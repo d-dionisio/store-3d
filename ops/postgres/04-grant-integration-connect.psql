@@ -1,0 +1,19 @@
+-- Dedicated integration database only. Invoke with
+-- psql -v expected_database=loja_3d_integration_test ... .
+-- Never use this file against loja_3d or loja_3d_test.
+\set ON_ERROR_STOP on
+\if :{?expected_database}
+\else
+  \echo 'expected_database is required; no changes were made'
+  \quit 3
+\endif
+SELECT current_database() = :'expected_database'
+   AND current_database() = 'loja_3d_integration_test' AS target_ok \gset
+\if :target_ok
+  SELECT pg_catalog.format(
+    'GRANT CONNECT, CREATE ON DATABASE %I TO formo3d_integration_test', current_database()
+  ) \gexec
+\else
+  \echo 'integration CONNECT grant is restricted to loja_3d_integration_test; no changes were made'
+  \quit 3
+\endif

@@ -73,29 +73,9 @@ func (h *AdminHandler) mutationSession(r *http.Request) (domain.Session, error) 
 	return session, err
 }
 func (h *AdminHandler) Login(w http.ResponseWriter, r *http.Request) {
-	if h.identityRequired {
-		h.identityLogin(w, r)
-		return
-	}
-	if !h.limiter.Allow(adminIP(r)) {
-		writeQuoteJSON(w, 429, map[string]any{"error": map[string]string{"code": "rate_limited", "message": "Muitas tentativas."}})
-		return
-	}
-	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body) != nil {
-		adminError(w, app.ErrInvalid)
-		return
-	}
-	session, token, csrf, err := h.service.Login(r.Context(), body.Email, body.Password, adminIP(r), r.UserAgent())
-	if err != nil {
-		adminError(w, err)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: "loja3d_admin_session", Value: token, Path: "/", HttpOnly: true, Secure: h.secureCookies, SameSite: http.SameSiteStrictMode, MaxAge: int(time.Until(session.ExpiresAt).Seconds())})
-	writeQuoteJSON(w, 200, map[string]any{"data": map[string]any{"csrf_token": csrf, "user": map[string]string{"email": session.Email, "name": session.FullName, "role": session.Role}}})
+	// Administrative sessions must only be issued by the identity flow after
+	// successful MFA. Never fall back to the legacy password-only service login.
+	h.identityLogin(w, r)
 }
 func (h *AdminHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	session, err := h.session(r)

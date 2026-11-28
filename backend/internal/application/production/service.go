@@ -318,6 +318,11 @@ func (s *Service) CreateQualityInspection(ctx context.Context, a admindomain.Ses
 	if err := require(canRead(a)); err != nil {
 		return "", err
 	}
+	// Routine inspection records may report a conditional result. Approval and
+	// rejection are separate manager-only commands with their own transitions.
+	if in.Result != domain.InspectionConditional {
+		return "", ErrForbidden
+	}
 	return s.repo.Inspect(ctx, run, a.UserID, in)
 }
 func (s *Service) ApproveProductionRun(ctx context.Context, a admindomain.Session, run string, in InspectionInput, version int64) (RunView, error) {

@@ -24,7 +24,7 @@ func main() {
 		slog.Error("invalid transactional email worker configuration", "reason", e.Error())
 		os.Exit(1)
 	}
-	databaseConfig, e := postgres.LoadConfig()
+	databaseConfig, e := loadWorkerDatabaseConfig(os.Getenv)
 	if e != nil {
 		slog.Error("invalid database configuration")
 		os.Exit(1)

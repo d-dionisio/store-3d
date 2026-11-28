@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,4 +236,39 @@ func TestAdminReauthenticationPostgreSQL(t *testing.T) {
 		t.Fatalf("failed persistence changed evidence state; unconsumed rows=%d err=%v", consumedCount, err)
 	}
 	t.Log("induced PostgreSQL write failure propagated; evidence consumption rolled back")
+
+	// Reauthentication evidence consumption and administrative deactivation
+	// share identity -> session lock ordering. Either the evidence is consumed
+	// before deactivation or rejected after it; no live session survives.
+	reauthSession := session("owner", time.Now().Add(time.Hour), false)
+	reauthHash := issue(ids["owner"], reauthSession, time.Minute)
+	startRevocation := make(chan struct{})
+	var race sync.WaitGroup
+	race.Add(2)
+	consumeResult := make(chan error, 1)
+	deactivateResult := make(chan error, 1)
+	go func() {
+		defer race.Done()
+		<-startRevocation
+		consumeResult <- NewIdentityRepository(poolA).ConsumeReauthEvidence(ctx, "admin", reauthSession, reauthHash)
+	}()
+	go func() {
+		defer race.Done()
+		<-startRevocation
+		_, updateErr := NewAdminRepository(poolB).UpdateInternalUser(ctx, ids["owner"], "admin", "blocked", ids["other"])
+		deactivateResult <- updateErr
+	}()
+	close(startRevocation)
+	race.Wait()
+	consumeErr, deactivateErr := <-consumeResult, <-deactivateResult
+	if deactivateErr != nil {
+		t.Fatalf("concurrent admin deactivation failed: %v", deactivateErr)
+	}
+	if consumeErr != nil && !errors.Is(consumeErr, app.ErrUnauthorized) {
+		t.Fatalf("unexpected concurrent reauthentication result: %v", consumeErr)
+	}
+	var remainingSessions int
+	if err = observer.QueryRow(ctx, `SELECT count(*) FROM admin_sessions WHERE admin_user_id=$1 AND revoked_at IS NULL AND expires_at>now()`, ids["owner"]).Scan(&remainingSessions); err != nil || remainingSessions != 0 {
+		t.Fatalf("deactivation left active sessions=%d err=%v", remainingSessions, err)
+	}
 }

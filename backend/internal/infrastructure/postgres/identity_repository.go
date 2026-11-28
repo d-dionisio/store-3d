@@ -169,8 +169,28 @@ func (r *IdentityRepository) ResetPassword(ctx context.Context, hash, passwordHa
 }
 func (r *IdentityRepository) UpdatePassword(ctx context.Context, kind, id, hash string) error {
 	if kind == "admin" {
-		_, e := r.pool.Exec(ctx, `UPDATE admin_users SET password_hash=$2,updated_at=now() WHERE id=$1`, id, hash)
-		return e
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		var status string
+		if err = tx.QueryRow(ctx, `SELECT status FROM admin_users WHERE id=$1 FOR UPDATE`, id).Scan(&status); err != nil {
+			return noRows(err)
+		}
+		if err = lockAdminSessions(ctx, tx, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1 AND revoked_at IS NULL`, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE auth_challenges SET consumed_at=coalesce(consumed_at,now()) WHERE admin_user_id=$1 AND consumed_at IS NULL`, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE admin_users SET password_hash=$2,updated_at=now() WHERE id=$1`, id, hash); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	_, e := r.pool.Exec(ctx, `UPDATE users SET password_hash=$2,password_changed_at=now(),updated_at=now() WHERE id=$1`, id, hash)
 	return e
@@ -231,7 +251,7 @@ func (r *IdentityRepository) GetFactor(ctx context.Context, kind, id string) (ap
 	e := r.pool.QueryRow(ctx, `SELECT id,secret_ciphertext,key_version,enabled_at IS NOT NULL,last_accepted_counter FROM auth_mfa_factors WHERE `+column+`=$1`, id).Scan(&f.ID, &f.Ciphertext, &f.KeyVersion, &f.Enabled, &f.LastCounter)
 	return f, noRows(e)
 }
-func (r *IdentityRepository) CreateChallenge(ctx context.Context, kind, id, purpose, hash, ip, ua string, expires time.Time) error {
+func (r *IdentityRepository) CreateChallenge(ctx context.Context, kind, id, purpose, hash, expectedPasswordHash, ip, ua string, expires time.Time) error {
 	column := "user_id"
 	if kind == "admin" {
 		column = "admin_user_id"
@@ -241,6 +261,27 @@ func (r *IdentityRepository) CreateChallenge(ctx context.Context, kind, id, purp
 		return e
 	}
 	defer tx.Rollback(ctx)
+	if kind == "admin" {
+		var status, currentPasswordHash string
+		if e = tx.QueryRow(ctx, `SELECT status,password_hash FROM admin_users WHERE id=$1 FOR UPDATE`, id).Scan(&status, &currentPasswordHash); e != nil || status != "active" {
+			return app.ErrUnauthorized
+		}
+		if expectedPasswordHash != "" && currentPasswordHash != expectedPasswordHash {
+			return app.ErrUnauthorized
+		}
+	} else if kind == "customer" {
+		var status string
+		if expectedPasswordHash != "" {
+			var currentPasswordHash string
+			if e = tx.QueryRow(ctx, `SELECT status,password_hash FROM users WHERE id=$1 FOR UPDATE`, id).Scan(&status, &currentPasswordHash); e != nil || status != "active" || currentPasswordHash != expectedPasswordHash {
+				return app.ErrUnauthorized
+			}
+		} else if e = tx.QueryRow(ctx, `SELECT status FROM users WHERE id=$1 FOR UPDATE`, id).Scan(&status); e != nil || status != "active" {
+			return app.ErrUnauthorized
+		}
+	} else {
+		return app.ErrUnauthorized
+	}
 	if _, e = tx.Exec(ctx, `INSERT INTO auth_challenges(`+column+`,purpose,token_hash,ip_address,user_agent,expires_at) VALUES($1,$2,$3,nullif($4,'')::inet,left($5,500),$6)`, id, purpose, hash, ip, ua, expires); e != nil {
 		return e
 	}
@@ -285,14 +326,12 @@ func (r *IdentityRepository) GetChallenge(ctx context.Context, hash string) (app
 }
 func createIdentitySession(ctx context.Context, tx pgx.Tx, kind, id, tokenHash, csrfHash, ip, ua string, expires time.Time) (app.Session, error) {
 	var s app.Session
-	s.Kind, s.IdentityID = kind, id
-	if kind == "admin" {
-		e := tx.QueryRow(ctx, `INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at,authentication_level) VALUES($1,$2,$3,nullif($4,'')::inet,left($5,500),$6,'mfa') RETURNING id,expires_at`, id, tokenHash, csrfHash, ip, ua, expires).Scan(&s.ID, &s.ExpiresAt)
-		if e == nil {
-			e = tx.QueryRow(ctx, `SELECT email,full_name,role FROM admin_users WHERE id=$1`, id).Scan(&s.Email, &s.FullName, &s.Role)
-		}
-		return s, e
+	// Generic session creation is customer-only. Admin sessions are created
+	// exclusively by the verified MFA completion paths below.
+	if kind != "customer" {
+		return s, app.ErrUnauthorized
 	}
+	s.Kind, s.IdentityID = kind, id
 	level := "password"
 	e := tx.QueryRow(ctx, `INSERT INTO customer_sessions(user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at,authentication_level) VALUES($1,$2,$3,nullif($4,'')::inet,left($5,500),$6,$7) RETURNING id,expires_at`, id, tokenHash, csrfHash, ip, ua, expires, level).Scan(&s.ID, &s.ExpiresAt)
 	if e == nil {
@@ -300,7 +339,70 @@ func createIdentitySession(ctx context.Context, tx pgx.Tx, kind, id, tokenHash, 
 	}
 	return s, e
 }
+
+func createVerifiedAdminMFASession(ctx context.Context, tx pgx.Tx, id, tokenHash, csrfHash, ip, ua string, expires time.Time) (app.Session, error) {
+	var s app.Session
+	s.Kind, s.IdentityID = "admin", id
+	err := tx.QueryRow(ctx, `
+		INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at,authentication_level)
+		VALUES($1,$2,$3,nullif($4,'')::inet,left($5,500),$6,'mfa')
+		RETURNING id,expires_at`, id, tokenHash, csrfHash, ip, ua, expires).Scan(&s.ID, &s.ExpiresAt)
+	if err != nil {
+		return app.Session{}, err
+	}
+	err = tx.QueryRow(ctx, `SELECT email,full_name,role FROM admin_users WHERE id=$1 AND status='active'`, id).Scan(&s.Email, &s.FullName, &s.Role)
+	if err != nil {
+		return app.Session{}, noRows(err)
+	}
+	return s, nil
+}
+
+func createVerifiedIdentitySession(ctx context.Context, tx pgx.Tx, kind, id, tokenHash, csrfHash, ip, ua string, expires time.Time) (app.Session, error) {
+	if kind == "admin" {
+		return createVerifiedAdminMFASession(ctx, tx, id, tokenHash, csrfHash, ip, ua, expires)
+	}
+	if kind == "customer" {
+		return createIdentitySession(ctx, tx, kind, id, tokenHash, csrfHash, ip, ua, expires)
+	}
+	return app.Session{}, app.ErrUnauthorized
+}
+
+// lockMFAChallenge reads the owner to establish the global administrative
+// lock order, then locks and revalidates the challenge before consuming proof.
+func lockMFAChallenge(ctx context.Context, tx pgx.Tx, challengeHash string) (kind, id, purpose string, err error) {
+	var adminID, userID *string
+	err = tx.QueryRow(ctx, `SELECT admin_user_id,user_id,purpose FROM auth_challenges WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now()`, challengeHash).Scan(&adminID, &userID, &purpose)
+	if err != nil {
+		return "", "", "", noRows(err)
+	}
+	switch {
+	case adminID != nil && userID == nil:
+		kind, id = "admin", *adminID
+		var status string
+		if err = tx.QueryRow(ctx, `SELECT status FROM admin_users WHERE id=$1 FOR UPDATE`, id).Scan(&status); err != nil || status != "active" {
+			return "", "", "", app.ErrUnauthorized
+		}
+	case userID != nil && adminID == nil:
+		kind, id = "customer", *userID
+	default:
+		return "", "", "", app.ErrUnauthorized
+	}
+	var lockedAdminID, lockedUserID *string
+	var lockedPurpose string
+	err = tx.QueryRow(ctx, `SELECT admin_user_id,user_id,purpose FROM auth_challenges WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE`, challengeHash).Scan(&lockedAdminID, &lockedUserID, &lockedPurpose)
+	if err != nil {
+		return "", "", "", noRows(err)
+	}
+	if lockedPurpose != purpose || (kind == "admin" && (lockedAdminID == nil || *lockedAdminID != id || lockedUserID != nil)) || (kind == "customer" && (lockedUserID == nil || *lockedUserID != id || lockedAdminID != nil)) {
+		return "", "", "", app.ErrUnauthorized
+	}
+	return kind, id, purpose, nil
+}
+
 func (r *IdentityRepository) CreateSession(ctx context.Context, kind, id, tokenHash, csrfHash, ip, ua string, expires time.Time) (app.Session, error) {
+	if kind != "customer" {
+		return app.Session{}, app.ErrUnauthorized
+	}
 	tx, e := r.pool.Begin(ctx)
 	if e != nil {
 		return app.Session{}, e
@@ -310,11 +412,7 @@ func (r *IdentityRepository) CreateSession(ctx context.Context, kind, id, tokenH
 	if e != nil {
 		return s, e
 	}
-	if kind == "admin" {
-		_, e = tx.Exec(ctx, `UPDATE admin_users SET failed_login_attempts=0,locked_until=NULL,last_login_at=now() WHERE id=$1`, id)
-	} else {
-		_, e = tx.Exec(ctx, `UPDATE users SET failed_login_attempts=0,locked_until=NULL WHERE id=$1`, id)
-	}
+	_, e = tx.Exec(ctx, `UPDATE users SET failed_login_attempts=0,locked_until=NULL WHERE id=$1`, id)
 	if e != nil {
 		return s, e
 	}
@@ -326,16 +424,9 @@ func (r *IdentityRepository) EnableFactorAndSession(ctx context.Context, challen
 		return app.Session{}, e
 	}
 	defer tx.Rollback(ctx)
-	var kind, id, purpose string
-	var adminID, userID *string
-	e = tx.QueryRow(ctx, `SELECT admin_user_id,user_id,purpose FROM auth_challenges WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE`, challengeHash).Scan(&adminID, &userID, &purpose)
+	kind, id, purpose, e := lockMFAChallenge(ctx, tx, challengeHash)
 	if e != nil {
-		return app.Session{}, noRows(e)
-	}
-	if adminID != nil {
-		kind, id = "admin", *adminID
-	} else {
-		kind, id = "customer", *userID
+		return app.Session{}, e
 	}
 	if purpose != kind+"_mfa_setup" {
 		return app.Session{}, app.ErrUnauthorized
@@ -357,9 +448,14 @@ func (r *IdentityRepository) EnableFactorAndSession(ctx context.Context, challen
 	if e != nil {
 		return app.Session{}, e
 	}
-	s, e := createIdentitySession(ctx, tx, kind, id, tokenHash, csrfHash, ip, ua, expires)
+	s, e := createVerifiedIdentitySession(ctx, tx, kind, id, tokenHash, csrfHash, ip, ua, expires)
 	if e != nil {
 		return s, e
+	}
+	if kind == "admin" {
+		if _, e = tx.Exec(ctx, `UPDATE admin_users SET failed_login_attempts=0,locked_until=NULL,last_login_at=now() WHERE id=$1`, id); e != nil {
+			return app.Session{}, e
+		}
 	}
 	event := kind + ".mfa.enrollment"
 	if e = insertIdentitySecurityEvent(ctx, tx, kind, id, event, "success", ip); e != nil {
@@ -373,16 +469,9 @@ func (r *IdentityRepository) CompleteMFAAndSession(ctx context.Context, challeng
 		return app.Session{}, e
 	}
 	defer tx.Rollback(ctx)
-	var kind, id, purpose string
-	var adminID, userID *string
-	e = tx.QueryRow(ctx, `SELECT admin_user_id,user_id,purpose FROM auth_challenges WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE`, challengeHash).Scan(&adminID, &userID, &purpose)
+	kind, id, purpose, e := lockMFAChallenge(ctx, tx, challengeHash)
 	if e != nil {
-		return app.Session{}, noRows(e)
-	}
-	if adminID != nil {
-		kind, id = "admin", *adminID
-	} else {
-		kind, id = "customer", *userID
+		return app.Session{}, e
 	}
 	if purpose != kind+"_mfa_login" && purpose != kind+"_strong_reauth" {
 		return app.Session{}, app.ErrUnauthorized
@@ -407,9 +496,14 @@ func (r *IdentityRepository) CompleteMFAAndSession(ctx context.Context, challeng
 	if e != nil {
 		return app.Session{}, e
 	}
-	s, e := createIdentitySession(ctx, tx, kind, id, tokenHash, csrfHash, ip, ua, expires)
+	s, e := createVerifiedIdentitySession(ctx, tx, kind, id, tokenHash, csrfHash, ip, ua, expires)
 	if e != nil {
 		return s, e
+	}
+	if kind == "admin" {
+		if _, e = tx.Exec(ctx, `UPDATE admin_users SET failed_login_attempts=0,locked_until=NULL,last_login_at=now() WHERE id=$1`, id); e != nil {
+			return app.Session{}, e
+		}
 	}
 	event := kind + ".mfa.login"
 	if purpose == kind+"_strong_reauth" {
@@ -453,8 +547,25 @@ func (r *IdentityRepository) DisableMFA(ctx context.Context, kind, id string) er
 }
 func (r *IdentityRepository) RevokeSessions(ctx context.Context, kind, id string) error {
 	if kind == "admin" {
-		_, e := r.pool.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1`, id)
-		return e
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		var status string
+		if err = tx.QueryRow(ctx, `SELECT status FROM admin_users WHERE id=$1 FOR UPDATE`, id).Scan(&status); err != nil {
+			return noRows(err)
+		}
+		if err = lockAdminSessions(ctx, tx, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1`, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE auth_challenges SET consumed_at=coalesce(consumed_at,now()) WHERE admin_user_id=$1 AND consumed_at IS NULL`, id); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	_, e := r.pool.Exec(ctx, `UPDATE customer_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE user_id=$1`, id)
 	return e

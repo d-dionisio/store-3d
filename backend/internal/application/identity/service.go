@@ -61,7 +61,7 @@ type Repository interface {
 	RecordFailure(context.Context, string, string, string) error
 	UpsertPendingFactor(context.Context, string, string, []byte, int16) (Factor, error)
 	GetFactor(context.Context, string, string) (Factor, error)
-	CreateChallenge(context.Context, string, string, string, string, string, string, time.Time) error
+	CreateChallenge(context.Context, string, string, string, string, string, string, string, time.Time) error
 	GetChallenge(context.Context, string) (Challenge, error)
 	EnableFactorAndSession(context.Context, string, string, int64, []string, string, string, string, string, time.Time) (Session, error)
 	CompleteMFAAndSession(context.Context, string, *int64, string, string, string, string, string, time.Time) (Session, error)
@@ -291,7 +291,9 @@ func (s *Service) StartLogin(ctx context.Context, kind, email, password, ip, ua 
 	}
 	if needsRehash {
 		if upgraded, hashErr := security.HashPassword(password); hashErr == nil {
-			_ = s.repo.UpdatePassword(ctx, kind, identity.ID, upgraded)
+			if updateErr := s.repo.UpdatePassword(ctx, kind, identity.ID, upgraded); updateErr == nil {
+				identity.PasswordHash = upgraded
+			}
 		}
 	}
 	factor, e := s.repo.GetFactor(ctx, kind, identity.ID)
@@ -319,7 +321,7 @@ func (s *Service) StartLogin(ctx context.Context, kind, email, password, ip, ua 
 		if e != nil {
 			return LoginResult{}, e
 		}
-		if e = s.repo.CreateChallenge(ctx, kind, identity.ID, "admin_mfa_setup", hash, ip, ua, s.now().Add(10*time.Minute)); e != nil {
+		if e = s.repo.CreateChallenge(ctx, kind, identity.ID, "admin_mfa_setup", hash, identity.PasswordHash, ip, ua, s.now().Add(10*time.Minute)); e != nil {
 			return LoginResult{}, e
 		}
 		return LoginResult{ChallengeToken: raw, Action: "mfa_setup_required", SetupSecret: secret, SetupURI: security.TOTPUri("Loja 3D Admin", identity.Email, secret)}, nil
@@ -329,7 +331,7 @@ func (s *Service) StartLogin(ctx context.Context, kind, email, password, ip, ua 
 		return LoginResult{}, e
 	}
 	purpose := kind + "_mfa_login"
-	if e = s.repo.CreateChallenge(ctx, kind, identity.ID, purpose, hash, ip, ua, s.now().Add(5*time.Minute)); e != nil {
+	if e = s.repo.CreateChallenge(ctx, kind, identity.ID, purpose, hash, identity.PasswordHash, ip, ua, s.now().Add(5*time.Minute)); e != nil {
 		return LoginResult{}, e
 	}
 	return LoginResult{ChallengeToken: raw, Action: "mfa_required"}, nil
@@ -442,7 +444,7 @@ func (s *Service) BeginSetup(ctx context.Context, kind, id, email, ip, ua string
 	if e != nil {
 		return LoginResult{}, e
 	}
-	if e = s.repo.CreateChallenge(ctx, kind, id, kind+"_mfa_setup", hash, ip, ua, s.now().Add(10*time.Minute)); e != nil {
+	if e = s.repo.CreateChallenge(ctx, kind, id, kind+"_mfa_setup", hash, "", ip, ua, s.now().Add(10*time.Minute)); e != nil {
 		return LoginResult{}, e
 	}
 	return LoginResult{Action: "mfa_setup_required", ChallengeToken: raw, SetupSecret: secret, SetupURI: security.TOTPUri("Loja 3D", email, secret)}, nil

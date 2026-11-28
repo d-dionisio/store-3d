@@ -72,15 +72,9 @@ As imagens demonstrativas são assets originais locais. O frontend não deve dep
 
 A API usa um único processo Go e `http.Server` com timeouts explícitos. O encerramento é gracioso em `SIGINT` ou `SIGTERM`.
 
-O pool PostgreSQL:
+A composição cria três pools PostgreSQL com DSNs obrigatórios e sem fallback: `DATABASE_URL` para domínios gerais, `PAYMENT_API_DATABASE_URL` para comandos/consulta de pagamentos e `WEBHOOK_INGRESS_DATABASE_URL` para recepção/deduplicação durável. As URLs precisam apontar para o mesmo endpoint/database, mas com os papéis de processo correspondentes. Cada pool é validado antes do uso, verifica a identidade efetiva (`current_database()`, `current_user`, PostgreSQL 17) e é fechado no encerramento ou em falha parcial de startup. Nenhum DSN é registrado.
 
-- É criado no `main` e não é global.
-- Usa `DATABASE_URL`.
-- Configura `DB_MAX_CONNS`, `DB_MIN_CONNS` e `DB_CONNECT_TIMEOUT`.
-- Define lifetime, idle time e health period das conexões.
-- Executa `Ping` com contexto e timeout antes de iniciar o servidor.
-- É fechado durante o encerramento da API.
-- Não registra DSN ou credenciais em logs.
+`PaymentCommandRepository` expõe apenas comandos PIX/cartão e consulta de status. `PaymentWebhookIngressRepository` expõe apenas persistência/deduplicação da Inbox. O Payment Worker permanece em processo e pool próprios, usando exclusivamente `PAYMENT_WORKER_DATABASE_URL`; a transação de reconciliação não é dividida. O Email Worker usa exclusivamente `EMAIL_WORKER_DATABASE_URL`. As roles/runtime URLs ainda dependem de provisionamento operacional e grants fora desta alteração; até lá, os processos recusam o antigo `formo3d_test`.
 
 ## Health e readiness
 
@@ -641,4 +635,8 @@ O frontend inclui Playwright Test/Chromium, autenticação manual pela tela admi
 As capturas anteriores atribuíram os dois overflows a constraints de CSS, sem evidência de regressão de componentes ou dados. Os filtros do histórico receberam tracks e controles com largura mínima zero e quebra responsiva; o resumo do detalhe de job passou a quebrar referências longas. A tabela de detalhe permanece em contêiner com rolagem interna, sem mascarar overflow da página.
 
 A investigação de disponibilidade requer distinguir erro 401/403/500, configuração da API e ausência de registros. A rodada anterior observou estados visuais, não os status das consultas SSR; essa retomada evitou repetir consultas porque não podia provar que a API local estivesse ligada ao banco isolado. Assim, não atribuímos causa sem evidência e a homologação visual pós-correção permanece pendente até haver serviços ativos e fonte de dados autorizada. Nenhuma autenticação, autorização ou integração backend foi alterada.
+
+# Webhook Inbox de pagamentos
+
+A migration 000029 fornece `payment_webhook_inbox` e `payment_webhook_replay_keys`. O claim usa `FOR UPDATE SKIP LOCKED`, leases UUID e fencing; retries são limitados e dead-letter preserva o evento. O processor opt-in consulta o recurso autenticado no Mercado Pago e compartilha uma transação com a reconciliação financeira e conclusão da Inbox. Ele não é iniciado pela API nem habilitado automaticamente. `provider_updated_at` é a única versão temporal do snapshot; timestamps ausentes não são substituídos pelo relógio local. O fluxo não usa o payload do webhook para definir estado financeiro. A política de TTL de replay segue pendente. Evidências e limitações: [documentação da Inbox](payment-webhook-inbox.md).
 

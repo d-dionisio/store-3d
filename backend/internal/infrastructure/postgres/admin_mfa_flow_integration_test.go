@@ -7,11 +7,13 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +84,13 @@ func TestAdminMFASessionPostgreSQL(t *testing.T) {
 	}
 
 	repository := NewIdentityRepository(pool)
+	if _, err = repository.CreateSession(ctx, "admin", adminID, security.TokenHash("forbidden-password-only-session"), security.TokenHash("csrf"), "127.0.0.1", "test", time.Now().Add(time.Hour)); !errors.Is(err, identityapp.ErrUnauthorized) {
+		t.Fatalf("generic admin session creation must require verified MFA: %v", err)
+	}
+	var genericSessions int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM admin_sessions WHERE admin_user_id=$1`, adminID).Scan(&genericSessions); err != nil || genericSessions != 0 {
+		t.Fatalf("generic session path created an admin session: count=%d err=%v", genericSessions, err)
+	}
 	identityService := identityapp.New(repository, nil, cipher, "")
 	adminService := adminapp.New(NewAdminRepository(pool))
 	handler := handlers.NewAdminHandler(adminService, true, identityService)
@@ -209,6 +218,57 @@ func TestAdminMFASessionPostgreSQL(t *testing.T) {
 	}
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM admin_audit_events WHERE admin_user_id=$1 AND action='admin.logout' AND outcome='success'`, adminID).Scan(&events); err != nil || events != 1 {
 		t.Fatalf("logout audit events=%d err=%v; want 1", events, err)
+	}
+
+	// Race MFA completion against a role/status change. Completion either
+	// linearizes first and its session is revoked by the change, or observes the
+	// revoked challenge/inactive account. No active session may survive.
+	var raceAdminID, raceFactorID string
+	if err = pool.QueryRow(ctx, `INSERT INTO admin_users(email,full_name,password_hash,role,status) VALUES($1,'Concurrent MFA Fixture',$2,'production_manager','active') RETURNING id::text`, "mfa-race-"+fixtureID+"@example.invalid", passwordHash).Scan(&raceAdminID); err != nil {
+		t.Fatal("insert isolated concurrent MFA admin:", err)
+	}
+	if err = pool.QueryRow(ctx, `INSERT INTO auth_mfa_factors(admin_user_id,secret_ciphertext,key_version,enabled_at) VALUES($1,$2,1,now()) RETURNING id::text`, raceAdminID, ciphertext).Scan(&raceFactorID); err != nil {
+		t.Fatal("insert isolated concurrent MFA factor:", err)
+	}
+	_ = raceFactorID
+	raceChallenge := security.TokenHash("mfa-race-challenge-" + fixtureID)
+	raceSessionToken, raceCSRF := security.TokenHash("mfa-race-session-"+fixtureID), security.TokenHash("mfa-race-csrf-"+fixtureID)
+	if err = repository.CreateChallenge(ctx, "admin", raceAdminID, "admin_mfa_login", raceChallenge, passwordHash, "127.0.0.1", "integration-test", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal("create isolated MFA race challenge:", err)
+	}
+	racePool, err := schema.OpenPoolWithApplicationName(ctx, "admin-mfa-role-race")
+	if err != nil {
+		t.Fatal("open independent MFA race pool:", err)
+	}
+	barrier := make(chan struct{})
+	completeResult, roleChangeResult := make(chan error, 1), make(chan error, 1)
+	var raceWG sync.WaitGroup
+	raceWG.Add(2)
+	counter := time.Now().Unix() / 30
+	go func() {
+		defer raceWG.Done()
+		<-barrier
+		_, completeErr := NewIdentityRepository(pool).CompleteMFAAndSession(ctx, raceChallenge, &counter, "", raceSessionToken, raceCSRF, "127.0.0.1", "integration-test", time.Now().Add(time.Hour))
+		completeResult <- completeErr
+	}()
+	go func() {
+		defer raceWG.Done()
+		<-barrier
+		_, updateErr := NewAdminRepository(racePool).UpdateInternalUser(ctx, raceAdminID, "production_manager", "blocked", adminID)
+		roleChangeResult <- updateErr
+	}()
+	close(barrier)
+	raceWG.Wait()
+	completeErr, updateErr := <-completeResult, <-roleChangeResult
+	if updateErr != nil {
+		t.Fatalf("concurrent admin role/status update failed: %v", updateErr)
+	}
+	if completeErr != nil && !errors.Is(completeErr, identityapp.ErrUnauthorized) {
+		t.Fatalf("unexpected MFA completion race error: %v", completeErr)
+	}
+	var survivingSessions int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM admin_sessions WHERE admin_user_id=$1 AND revoked_at IS NULL AND expires_at>now()`, raceAdminID).Scan(&survivingSessions); err != nil || survivingSessions != 0 {
+		t.Fatalf("concurrent role change left active MFA sessions=%d err=%v", survivingSessions, err)
 	}
 }
 

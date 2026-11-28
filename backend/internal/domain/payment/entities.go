@@ -45,3 +45,24 @@ type Webhook struct {
 	EventID, EventType, ExternalPaymentID, RequestID, Signature string
 	Payload                                                     []byte
 }
+
+// WebhookInboxDelivery is the authenticated HTTP delivery persisted before any
+// financial reconciliation. Its notification metadata is untrusted and must
+// never be used as a payment identity.
+type WebhookInboxDelivery struct {
+	Provider, ExternalResourceID, NotificationID, EventType string
+	Payload                                                 []byte
+	PayloadSHA256                                           string
+	DeliveryKeyDigest                                       [32]byte
+	SignatureTimestamp                                      time.Time
+}
+
+// ClaimedWebhook is an inbox envelope held under a time-bounded lease. Payload
+// is passed only to an explicitly configured processor and must not be logged.
+type ClaimedWebhook struct {
+	ID, Provider, ExternalResourceID, EventType string
+	Payload                                     []byte
+	Attempts                                    int
+	LeaseToken                                  string
+	LeaseUntil                                  time.Time
+}

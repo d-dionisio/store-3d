@@ -9,6 +9,8 @@ import (
 	domain "example.com/loja-3d/backend/internal/domain/payment"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,7 +53,7 @@ func TestCreatePIXWithOrdersAPI(t *testing.T) {
 		_, _ = w.Write([]byte(pendingOrder))
 	}))
 	defer srv.Close()
-	c, e := New(srv.URL, "test-token", "secret", srv.Client())
+	c, e := New(srv.URL, "test-token", "secret", srv.Client(), time.Minute)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -94,7 +96,7 @@ func TestCreateCardWithOrdersAPIAnd3DS(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"ORD01CARD","status":"action_required","status_detail":"pending_challenge","country_code":"BRA","external_reference":"PED-CARD","total_amount":"120.00","last_updated_date":"2026-11-11T12:00:00Z","transactions":{"payments":[{"status":"action_required","status_detail":"pending_challenge","payment_method":{"id":"master","last_four_digits":"1234","transaction_security":{"url":"https://www.mercadopago.com/auth/card/challenge"}}}]}}`))
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, "token", "secret", srv.Client())
+	c, _ := New(srv.URL, "token", "secret", srv.Client(), time.Minute)
 	p, err := c.CreateCard(context.Background(), domain.CreateCardRequest{IdempotencyKey: "idem-card", OrderReference: "PED-CARD", PayerEmail: "buyer@example.com", AmountCents: 12000, Token: "card-token", PaymentMethodID: "master", Installments: 3})
 	if err != nil || p.Status != "pending" || p.StatusDetail != "pending_challenge" || p.AuthenticationURL == "" || p.CardLastFour != "1234" {
 		t.Fatalf("payment=%+v err=%v", p, err)
@@ -110,7 +112,7 @@ func TestGetOrderAndStatusMapping(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"ORD01APPROVED","status":"processed","status_detail":"partially_refunded","country_code":"BRA","external_reference":"PED-2","total_amount":"10.00","last_updated_date":"2026-11-11T12:00:00Z","transactions":{"payments":[{"status":"processed","status_detail":"partially_refunded","amount":"10.00","payment_method":{"id":"pix","type":"bank_transfer"}}],"refunds":[{"amount":"2.50"}]}}`))
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, "token", "secret", srv.Client())
+	c, _ := New(srv.URL, "token", "secret", srv.Client(), time.Minute)
 	p, e := c.GetPayment(context.Background(), "ORD01APPROVED")
 	if e != nil || p.Status != "approved" || p.RefundedCents != 250 || p.AmountCents != 1000 || p.ApprovedAt == nil {
 		t.Fatalf("payment=%+v err=%v", p, e)
@@ -128,7 +130,7 @@ func TestProviderFailureAndTimeout(t *testing.T) {
 	defer srv.Close()
 	h := srv.Client()
 	h.Timeout = 5 * time.Millisecond
-	c, _ := New(srv.URL, "token", "secret", h)
+	c, _ := New(srv.URL, "token", "secret", h, time.Minute)
 	if _, e := c.GetPayment(context.Background(), "ORD01TIMEOUT"); e == nil {
 		t.Fatal("expected timeout")
 	}
@@ -140,7 +142,7 @@ func TestCardDeclineMapsOrderFromPaymentRequiredEnvelope(t *testing.T) {
 		_, _ = w.Write([]byte(`{"errors":[{"code":"failed"}],"data":{"id":"ORD01DECLINED","status":"failed","status_detail":"failed","country_code":"BRA","external_reference":"PED-DECLINED","total_amount":"50.00","last_updated_date":"2026-11-11T12:00:00Z","transactions":{"payments":[{"status":"failed","status_detail":"cc_rejected_other_reason","payment_method":{"id":"master","type":"credit_card"}}]}}}`))
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, "token", "secret", srv.Client())
+	c, _ := New(srv.URL, "token", "secret", srv.Client(), time.Minute)
 	p, err := c.CreateCard(context.Background(), domain.CreateCardRequest{IdempotencyKey: "decline-key", OrderReference: "PED-DECLINED", PayerEmail: "buyer@example.com", AmountCents: 5000, Token: "card-token", PaymentMethodID: "master", Installments: 1})
 	if err != nil || p.Status != "rejected" || p.ID != "ORD01DECLINED" {
 		t.Fatalf("payment=%+v err=%v", p, err)
@@ -176,15 +178,82 @@ func TestMoneyExpirationAndStatusMapping(t *testing.T) {
 }
 
 func TestWebhookSignature(t *testing.T) {
-	c, _ := New("https://api.mercadopago.com", "token", "secret", http.DefaultClient)
-	manifest := "id:ord01test;request-id:req-1;ts:1700000000000;"
-	m := hmac.New(sha256.New, []byte("secret"))
-	_, _ = m.Write([]byte(manifest))
-	signature := "ts=1700000000000,v1=" + hex.EncodeToString(m.Sum(nil))
-	if !c.ValidateWebhook(signature, "req-1", "ORD01TEST") {
-		t.Fatal("valid signature rejected")
+	c, _ := New("https://api.mercadopago.com", "token", "secret", http.DefaultClient, 2*time.Minute)
+	now := time.UnixMilli(1_700_000_000_000).UTC()
+	c.now = func() time.Time { return now }
+
+	validSignature := func(timestamp string) string {
+		manifest := "id:ord01test;request-id:req-1;ts:" + timestamp + ";"
+		m := hmac.New(sha256.New, []byte("secret"))
+		_, _ = m.Write([]byte(manifest))
+		return "ts=" + timestamp + ",v1=" + hex.EncodeToString(m.Sum(nil))
 	}
-	if c.ValidateWebhook(signature, "req-2", "ORD01TEST") {
-		t.Fatal("invalid signature accepted")
+	t.Run("valid signature", func(t *testing.T) {
+		ts := strconv.FormatInt(now.UnixMilli(), 10)
+		signature := validSignature(ts)
+		if !c.ValidateWebhook(signature, "req-1", "ORD01TEST") {
+			t.Fatal("valid signature rejected")
+		}
+		issuedAt, ok := c.WebhookSignatureTimestamp(signature)
+		if !ok || !issuedAt.Equal(now) {
+			t.Fatalf("parsed authenticated timestamp=%s ok=%t want=%s", issuedAt, ok, now)
+		}
+		if c.ValidateWebhook(validSignature(ts), "req-2", "ORD01TEST") {
+			t.Fatal("signature accepted for a different request ID")
+		}
+	})
+	t.Run("inclusive temporal boundaries", func(t *testing.T) {
+		window := c.webhookTolerance.Milliseconds()
+		for _, timestamp := range []int64{now.UnixMilli() - window, now.UnixMilli() + window} {
+			ts := strconv.FormatInt(timestamp, 10)
+			if !c.ValidateWebhook(validSignature(ts), "req-1", "ORD01TEST") {
+				t.Errorf("signature at inclusive boundary %s rejected", ts)
+			}
+		}
+	})
+	t.Run("old and future timestamps outside the window", func(t *testing.T) {
+		window := c.webhookTolerance.Milliseconds()
+		for _, timestamp := range []int64{now.UnixMilli() - window - 1, now.UnixMilli() + window + 1} {
+			ts := strconv.FormatInt(timestamp, 10)
+			if c.ValidateWebhook(validSignature(ts), "req-1", "ORD01TEST") {
+				t.Errorf("signature outside temporal window %s accepted", ts)
+			}
+		}
+	})
+	t.Run("strict timestamp format", func(t *testing.T) {
+		for _, timestamp := range []string{"1700000000", "01700000000000", "+1700000000000", "1700000000000.0", "170000000000x", "9999999999999999999"} {
+			signature := validSignature(timestamp)
+			if c.ValidateWebhook(signature, "req-1", "ORD01TEST") {
+				t.Errorf("invalid timestamp %q accepted", timestamp)
+			}
+			if _, ok := c.WebhookSignatureTimestamp(signature); ok {
+				t.Errorf("invalid timestamp %q parsed", timestamp)
+			}
+		}
+	})
+	t.Run("malformed signature fields", func(t *testing.T) {
+		ts := strconv.FormatInt(now.UnixMilli(), 10)
+		for _, signature := range []string{
+			"",
+			"ts=" + ts,
+			"v1=abcd",
+			validSignature(ts) + ",ts=" + ts,
+			validSignature(ts) + ",v1=" + strings.Repeat("0", 64),
+		} {
+			if c.ValidateWebhook(signature, "req-1", "ORD01TEST") {
+				t.Errorf("malformed signature %q accepted", signature)
+			}
+		}
+	})
+}
+
+func TestParseWebhookTolerance(t *testing.T) {
+	for _, input := range []string{"", " ", "0s", "-1s", "not-a-duration"} {
+		if _, err := ParseWebhookTolerance(input); err == nil {
+			t.Errorf("ParseWebhookTolerance(%q) unexpectedly succeeded", input)
+		}
+	}
+	if got, err := ParseWebhookTolerance("2m30s"); err != nil || got != 150*time.Second {
+		t.Fatalf("ParseWebhookTolerance returned %s, %v", got, err)
 	}
 }

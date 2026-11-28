@@ -50,8 +50,8 @@ func TestProductionHandlerAuthCSRFRoleAndDTOIntegration(t *testing.T) {
 		}
 		token := fmt.Sprintf("production-http-token-%s-%d", role, suffix)
 		csrf := fmt.Sprintf("production-http-csrf-%s-%d", role, suffix)
-		_, createErr := adminRepository.CreateSession(ctx, userID, adminapp.Hash(token), adminapp.Hash(csrf), "127.0.0.1", "integration test", time.Now().Add(time.Hour))
-		if createErr != nil {
+		if _, createErr := pool.Exec(ctx, `INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at,authentication_level)
+			VALUES($1,$2,$3,'127.0.0.1','integration test',$4,'mfa')`, userID, adminapp.Hash(token), adminapp.Hash(csrf), time.Now().Add(time.Hour)); createErr != nil {
 			t.Fatal(createErr)
 		}
 		credentialsByRole[role] = credentials{token: token, csrf: csrf}

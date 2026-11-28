@@ -54,7 +54,7 @@ func TestIdentityRepositoryIntegration(t *testing.T) {
 		t.Fatal(e)
 	}
 	challengeHash := tokenHash("setup-challenge")
-	if e = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_setup", challengeHash, "127.0.0.1", "test", time.Now().Add(time.Minute)); e != nil {
+	if e = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_setup", challengeHash, "", "127.0.0.1", "test", time.Now().Add(time.Minute)); e != nil {
 		t.Fatal(e)
 	}
 	session, e := repo.EnableFactorAndSession(ctx, challengeHash, factor.ID, 123, []string{tokenHash("RECOVERY"), tokenHash("CONCURRENT")}, tokenHash("session"), tokenHash("csrf"), "127.0.0.1", "test", time.Now().Add(time.Hour))
@@ -65,14 +65,17 @@ func TestIdentityRepositoryIntegration(t *testing.T) {
 		t.Fatal("reused setup challenge accepted")
 	}
 	loginHash := tokenHash("login-challenge")
-	if e = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", loginHash, "127.0.0.1", "test", time.Now().Add(time.Minute)); e != nil {
+	if e = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", tokenHash("stale-password-challenge"), passwordHash+"stale", "127.0.0.1", "test", time.Now().Add(time.Minute)); e == nil {
+		t.Fatal("challenge issued after password verifier changed")
+	}
+	if e = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", loginHash, passwordHash, "127.0.0.1", "test", time.Now().Add(time.Minute)); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = repo.CompleteMFAAndSession(ctx, loginHash, nil, tokenHash("RECOVERY"), tokenHash("session-2"), tokenHash("csrf-2"), "127.0.0.1", "test", time.Now().Add(time.Hour)); e != nil {
 		t.Fatal(e)
 	}
 	secondHash := tokenHash("login-challenge-2")
-	_ = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", secondHash, "127.0.0.1", "test", time.Now().Add(time.Minute))
+	_ = repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", secondHash, passwordHash, "127.0.0.1", "test", time.Now().Add(time.Minute))
 	if _, e = repo.CompleteMFAAndSession(ctx, secondHash, nil, tokenHash("RECOVERY"), tokenHash("session-3"), tokenHash("csrf-3"), "127.0.0.1", "test", time.Now().Add(time.Hour)); e == nil {
 		t.Fatal("reused recovery code accepted")
 	}
@@ -84,7 +87,7 @@ func TestIdentityRepositoryIntegration(t *testing.T) {
 			defer wg.Done()
 			raw := "concurrent-challenge-" + string(rune('a'+index))
 			hash := tokenHash(raw)
-			if repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", hash, "127.0.0.1", "test", time.Now().Add(time.Minute)) != nil {
+			if repo.CreateChallenge(ctx, "customer", identity.ID, "customer_mfa_login", hash, passwordHash, "127.0.0.1", "test", time.Now().Add(time.Minute)) != nil {
 				return
 			}
 			if _, err := repo.CompleteMFAAndSession(ctx, hash, nil, tokenHash("CONCURRENT"), tokenHash(raw+"-session"), tokenHash(raw+"-csrf"), "127.0.0.1", "test", time.Now().Add(time.Hour)); err == nil {

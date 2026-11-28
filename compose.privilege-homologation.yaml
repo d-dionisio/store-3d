@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:17.6
+    container_name: ${PRIVILEGE_TEST_CONTAINER_NAME:?unique run container name required}
+    restart: "no"
+    labels:
+      com.formo3d.privilege-test.run-id: ${PRIVILEGE_TEST_RUN_ID:?UUID run ID required}
+      com.formo3d.privilege-test.resource-kind: postgres-container
+    environment:
+      POSTGRES_DB: formo3d_privilege_test
+      POSTGRES_USER: formo3d_privilege_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/bootstrap_password
+    ports:
+      - "127.0.0.1:${PRIVILEGE_TEST_PORT:?dedicated host port required}:5432"
+    volumes:
+      - privilege_data:/var/lib/postgresql/data
+    secrets:
+      - bootstrap_password
+    networks:
+      - isolated
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U formo3d_privilege_admin -d formo3d_privilege_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  privilege_data:
+    external: true
+    name: ${PRIVILEGE_TEST_VOLUME_NAME:?unique run volume required}
+
+networks:
+  isolated:
+    name: ${PRIVILEGE_TEST_NETWORK_NAME:?unique run network required}
+    labels:
+      com.formo3d.privilege-test.run-id: ${PRIVILEGE_TEST_RUN_ID:?UUID run ID required}
+      com.formo3d.privilege-test.resource-kind: postgres-network
+
+secrets:
+  bootstrap_password:
+    file: ${PRIVILEGE_TEST_BOOTSTRAP_PASSWORD_FILE:?external bootstrap secret file required}

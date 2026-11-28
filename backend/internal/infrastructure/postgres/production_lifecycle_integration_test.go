@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	productionapp "example.com/loja-3d/backend/internal/application/production"
@@ -16,7 +17,7 @@ import (
 // repository against a dedicated, migrated PostgreSQL database. It never uses
 // development orders as fixtures.
 func TestProductionLifecycleIntegration(t *testing.T) {
-	pool, ctx := newProductionIntegrationPool(t, "prod_lifecycle")
+	schema, pool, ctx := newProductionIntegrationSchema(t, "prod_lifecycle")
 	fixtureID, err := testpostgres.NewFixtureID()
 	if err != nil {
 		t.Fatal("create unique production-lifecycle fixture identifier")
@@ -38,7 +39,7 @@ func TestProductionLifecycleIntegration(t *testing.T) {
 	mustScan(`INSERT INTO product_variants(product_id,material_id,color_id,sku,price_cents,stock_quantity) VALUES($1,$2,$3,$4,1000,20) RETURNING id`, []any{productID, materialID, colorID, "LIFE-SKU-" + suffix}, &variantID)
 	mustScan(`INSERT INTO users(email,full_name,email_verified_at) VALUES($1,'Cliente Homologação',now()) RETURNING id`, []any{"life-" + suffix + "@example.test"}, &userID)
 	mustScan(`INSERT INTO orders(order_number,user_id,status,customer_name,customer_email,subtotal_cents,total_cents,payment_readiness) VALUES($1,$2,'confirmed','Cliente Homologação',$3,4000,4000,'ready') RETURNING id`, []any{"PED-LIFE-" + suffix, userID, "life-" + suffix + "@example.test"}, &orderID)
-	for index := 1; index <= 4; index++ {
+	for index := 1; index <= 5; index++ {
 		if _, err = pool.Exec(ctx, `INSERT INTO order_items(order_id,item_type,product_id,product_variant_id,product_name,description_snapshot,sku_snapshot,material_name,color_name,quantity,unit_price_cents) VALUES($1,'catalog',$2,$3,$4,'Snapshot',$5,'PLA','Azul',1,1000)`, orderID, productID, variantID, fmt.Sprintf("Produto %d", index), fmt.Sprintf("%s-%d", "LIFE-SKU-"+suffix, index)); err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +53,7 @@ func TestProductionLifecycleIntegration(t *testing.T) {
 	service := productionapp.New(NewProductionRepository(pool))
 	orderNumber := "PED-LIFE-" + suffix
 	created, err := service.CreateProductionJobsForPaidOrder(ctx, manager, orderNumber)
-	if err != nil || created != 4 {
+	if err != nil || created != 5 {
 		t.Fatalf("create jobs: count=%d err=%v", created, err)
 	}
 	created, err = service.CreateProductionJobsForPaidOrder(ctx, manager, orderNumber)
@@ -63,14 +64,14 @@ func TestProductionLifecycleIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobs := make([]productionapp.JobView, 0, 4)
+	jobs := make([]productionapp.JobView, 0, 5)
 	for _, job := range page.Items {
 		if job.OrderNumber == orderNumber {
 			jobs = append(jobs, job)
 		}
 	}
-	if len(jobs) != 4 {
-		t.Fatalf("fixture jobs=%d, want 4", len(jobs))
+	if len(jobs) != 5 {
+		t.Fatalf("fixture jobs=%d, want 5", len(jobs))
 	}
 
 	printer, err := service.CreatePrinter(ctx, manager, productionapp.PrinterInput{Code: "LIFE-PRINTER-" + suffix, Name: "A1 Homologação", Manufacturer: "Bambu Lab", Model: "A1", BuildWidthMM: 256, BuildDepthMM: 256, BuildHeightMM: 256, NozzleMicrons: 400})
@@ -98,6 +99,98 @@ func TestProductionLifecycleIntegration(t *testing.T) {
 	}
 	if _, err = service.AdjustSpoolBalance(ctx, manager, spool.ID, -2000, "Saldo inválido", spool.Version); err == nil {
 		t.Fatal("insufficient spool adjustment accepted")
+	}
+
+	// Two independent repository pools race to start one job. The parent job
+	// version/lock must serialize the run creation, leaving exactly one run.
+	queuedRaceJob, err := service.QueueProductionJob(ctx, manager, jobs[4].ID, "Fila concorrente", jobs[4].Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolA, err := schema.OpenPoolWithApplicationName(ctx, "production-start-a")
+	if err != nil {
+		t.Fatal("open first production start pool:", err)
+	}
+	poolB, err := schema.OpenPoolWithApplicationName(ctx, "production-start-b")
+	if err != nil {
+		t.Fatal("open second production start pool:", err)
+	}
+	services := []*productionapp.Service{
+		productionapp.New(NewProductionRepository(poolA)),
+		productionapp.New(NewProductionRepository(poolB)),
+	}
+	type startResult struct {
+		job productionapp.JobView
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan startResult, len(services))
+	var starts sync.WaitGroup
+	for _, participant := range services {
+		starts.Add(1)
+		go func(svc *productionapp.Service) {
+			defer starts.Done()
+			<-start
+			v, startErr := svc.StartPreparation(ctx, operator, queuedRaceJob.ID, printer.ID, queuedRaceJob.Version)
+			results <- startResult{job: v, err: startErr}
+		}(participant)
+	}
+	close(start)
+	starts.Wait()
+	close(results)
+	winners, raceRunID := 0, ""
+	for result := range results {
+		if result.err == nil {
+			winners++
+			if len(result.job.Runs) != 1 {
+				t.Fatalf("concurrent start runs=%d, want 1", len(result.job.Runs))
+			}
+			raceRunID = result.job.Runs[0].ID
+		} else if !errors.Is(result.err, productionapp.ErrConflict) {
+			t.Fatalf("unexpected concurrent start error: %v", result.err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("concurrent start winners=%d, want 1", winners)
+	}
+	var raceRuns int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM production_runs WHERE production_job_id=$1`, queuedRaceJob.ID).Scan(&raceRuns); err != nil || raceRuns != 1 {
+		t.Fatalf("concurrent start persisted runs=%d err=%v, want 1", raceRuns, err)
+	}
+	raceSpool, err := service.RegisterMaterialSpool(ctx, manager, productionapp.SpoolInput{Code: "LIFE-RACE-SPOOL-" + suffix, MaterialID: materialID, ColorID: colorID, Manufacturer: "Homologação", InitialWeightGrams: 100, CurrentWeightGrams: 100, CostPerKGCents: 12000})
+	if err != nil {
+		t.Fatal("create concurrent material spool:", err)
+	}
+	var consumes sync.WaitGroup
+	consumeResults := make(chan error, len(services))
+	consumeStart := make(chan struct{})
+	for _, participant := range services {
+		consumes.Add(1)
+		go func(svc *productionapp.Service) {
+			defer consumes.Done()
+			<-consumeStart
+			consumeResults <- svc.RecordMaterialConsumption(ctx, operator, raceRunID, raceSpool.ID, 60, 0)
+		}(participant)
+	}
+	close(consumeStart)
+	consumes.Wait()
+	close(consumeResults)
+	consumeSuccesses, consumeConflicts := 0, 0
+	for consumeErr := range consumeResults {
+		if consumeErr == nil {
+			consumeSuccesses++
+		} else if errors.Is(consumeErr, productionapp.ErrConflict) {
+			consumeConflicts++
+		} else {
+			t.Fatalf("unexpected concurrent material consumption error: %v", consumeErr)
+		}
+	}
+	if consumeSuccesses != 1 || consumeConflicts != 1 {
+		t.Fatalf("concurrent material consumption successes=%d conflicts=%d, want 1/1", consumeSuccesses, consumeConflicts)
+	}
+	var raceBalance int
+	if err = pool.QueryRow(ctx, `SELECT current_weight_grams FROM material_spools WHERE id=$1`, raceSpool.ID).Scan(&raceBalance); err != nil || raceBalance != 40 {
+		t.Fatalf("concurrent material balance=%d err=%v, want 40", raceBalance, err)
 	}
 
 	// Happy path: paid order -> queue -> preparation -> printing -> quality -> completion.

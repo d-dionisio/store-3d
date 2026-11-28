@@ -1,0 +1,8 @@
+[Unit]
+Description=Bound the approved Sandbox observer exposure window
+
+[Timer]
+# Replace with the exact owner-approved exposure duration before installation.
+OnActiveSec=REPLACE_WITH_APPROVED_DURATION
+AccuracySec=1s
+Unit=formo3d-webhook-observer-exposure-stop.service

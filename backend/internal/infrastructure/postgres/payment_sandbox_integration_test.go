@@ -34,7 +34,7 @@ func TestPaymentSandboxEndToEnd(t *testing.T) {
 	fixture, reference, repository := paymentFixture(t)
 	readyPaymentOrder(t, fixture, reference)
 
-	provider, err := mercadopago.New("https://api.mercadopago.com", token, secret, &http.Client{Timeout: 10 * time.Second})
+	provider, err := mercadopago.New("https://api.mercadopago.com", token, secret, &http.Client{Timeout: 10 * time.Second}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestCardSandboxEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	fixture, reference, repository := paymentFixture(t)
 	readyPaymentOrder(t, fixture, reference)
-	provider, err := mercadopago.New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second})
+	provider, err := mercadopago.New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestCardSandboxRealWebhookDelivery(t *testing.T) {
 	ctx := context.Background()
 	fixture, reference, repository := paymentFixture(t)
 	readyPaymentOrder(t, fixture, reference)
-	provider, err := mercadopago.New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second})
+	provider, err := mercadopago.New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

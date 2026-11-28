@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,6 +57,19 @@ func insertAdminFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 	return id
 }
 
+// These repository/authorization tests need an authenticated fixture, not an
+// MFA issuance test. The real MFA issuance flow is covered by the dedicated
+// identity integration suite.
+func insertAdminMFASessionFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID, suffix string) (token, csrf string) {
+	t.Helper()
+	token, csrf = "admin-session-fixture-"+suffix, "admin-csrf-fixture-"+suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,expires_at,authentication_level)
+		VALUES($1,$2,$3,now()+interval '1 hour','mfa')`, userID, app.Hash(token), app.Hash(csrf)); err != nil {
+		t.Fatalf("insert isolated authenticated admin fixture: %v", err)
+	}
+	return token, csrf
+}
+
 func TestLastActiveAdministratorGuardIntegration(t *testing.T) {
 	pool, ctx := newAdminRepositoryIntegrationPool(t, "admin_last")
 	suffix := uniqueAdminFixtureSuffix(t)
@@ -67,6 +81,46 @@ func TestLastActiveAdministratorGuardIntegration(t *testing.T) {
 	secondAdminID := insertAdminFixture(t, ctx, pool, suffix, "second-admin", "admin")
 	if _, err := repo.UpdateInternalUser(ctx, onlyAdminID, "quote_viewer", "active", secondAdminID); err != nil {
 		t.Fatalf("demotion with another active administrator failed: %v", err)
+	}
+}
+
+func TestConcurrentLastAdministratorDemotionsKeepOneActivePostgreSQL(t *testing.T) {
+	pool, ctx := newAdminRepositoryIntegrationPool(t, "admin_last_concurrent")
+	suffix := uniqueAdminFixtureSuffix(t)
+	first := insertAdminFixture(t, ctx, pool, suffix, "first-admin", "admin")
+	second := insertAdminFixture(t, ctx, pool, suffix, "second-admin", "admin")
+	repo := NewAdminRepository(pool)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, id := range []string{first, second} {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			<-start
+			_, err := repo.UpdateInternalUser(ctx, target, "quote_viewer", "active", first)
+			results <- err
+		}(id)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	succeeded, blocked := 0, 0
+	for err := range results {
+		if err == nil {
+			succeeded++
+		} else if errors.Is(err, app.ErrLastAdmin) {
+			blocked++
+		} else {
+			t.Fatalf("unexpected concurrent last-admin result: %v", err)
+		}
+	}
+	var active int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM admin_users WHERE role='admin' AND status='active'`).Scan(&active); err != nil {
+		t.Fatal("count remaining administrators:", err)
+	}
+	if succeeded != 1 || blocked != 1 || active != 1 {
+		t.Fatalf("demotions succeeded=%d blocked=%d active=%d; want 1/1/1", succeeded, blocked, active)
 	}
 }
 
@@ -98,9 +152,10 @@ func TestInternalUserManagementAndBootstrapGuardIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create operator: %v", err)
 	}
-	operatorSession, token, _, err := service.Login(ctx, created.Email, "Operator-Password-2026!", "127.0.0.1", "test")
-	if err != nil || token == "" {
-		t.Fatalf("operator login: %v", err)
+	token, _ := insertAdminMFASessionFixture(t, ctx, pool, created.ID, suffix)
+	operatorSession, err := service.Authenticate(ctx, token)
+	if err != nil {
+		t.Fatalf("authenticate operator fixture: %v", err)
 	}
 	if _, err = service.CreateInternalUser(ctx, operatorSession, "forbidden-"+suffix+"@example.invalid", "Forbidden fixture", "Forbidden-Password-2026!", "admin", "127.0.0.1"); !errors.Is(err, app.ErrForbidden) {
 		t.Fatalf("privilege escalation not blocked: %v", err)
@@ -118,8 +173,8 @@ func TestInternalUserManagementAndBootstrapGuardIntegration(t *testing.T) {
 	if err != nil || updated.Status != "blocked" {
 		t.Fatalf("block user: status=%q err=%v", updated.Status, err)
 	}
-	if _, _, _, err = service.Login(ctx, created.Email, "New-Operator-Password-2026!", "127.0.0.1", "test"); !errors.Is(err, app.ErrUnauthorized) {
-		t.Fatalf("blocked account logged in: %v", err)
+	if _, err = service.Authenticate(ctx, token); !errors.Is(err, app.ErrUnauthorized) {
+		t.Fatalf("blocked account session remained valid: %v", err)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte("Bootstrap-Password-2026!"), bcrypt.MinCost)
 	if err != nil {
@@ -154,9 +209,10 @@ func TestAdminAuthenticationAuthorizationAndAuditIntegration(t *testing.T) {
 	}
 	repo := NewAdminRepository(pool)
 	service := app.New(repo)
-	session, token, csrf, err := service.Login(ctx, email, "Integration-Password-2026!", "127.0.0.1", "integration-test")
+	token, csrf := insertAdminMFASessionFixture(t, ctx, pool, userID, suffix)
+	session, err := service.Authenticate(ctx, token)
 	if err != nil || token == "" || csrf == "" {
-		t.Fatalf("login failed: %v", err)
+		t.Fatalf("authenticate isolated MFA session fixture: %v", err)
 	}
 	authenticated, err := service.Authenticate(ctx, token)
 	if err != nil || authenticated.UserID != userID {
@@ -181,4 +237,104 @@ func TestAdminAuthenticationAuthorizationAndAuditIntegration(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM admin_audit_events WHERE admin_user_id=$1`, userID).Scan(&audits); err != nil || audits < 3 {
 		t.Fatalf("expected audit events, count=%d err=%v", audits, err)
 	}
+}
+
+func TestAdminSessionOperationsSerializeWithRoleChangeAndRevocationPostgreSQL(t *testing.T) {
+	if dsn, ok := os.LookupEnv(testpostgres.EnvDatabaseURL); !ok || strings.TrimSpace(dsn) == "" {
+		t.Skip("Admin session concurrency requires the dedicated TEST_DATABASE_URL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	schema, err := testpostgres.CreateSchema(ctx, t, "admin_lock_order")
+	if err != nil {
+		t.Fatal("create isolated admin lock-order schema:", err)
+	}
+	if err = schema.ApplyOfficialMigrations(ctx); err != nil {
+		t.Fatal("apply official migrations:", err)
+	}
+	poolA, err := schema.OpenPoolWithApplicationName(ctx, "admin-lock-a")
+	if err != nil {
+		t.Fatal("open first independent pool:", err)
+	}
+	poolB, err := schema.OpenPoolWithApplicationName(ctx, "admin-lock-b")
+	if err != nil {
+		t.Fatal("open second independent pool:", err)
+	}
+	suffix := uniqueAdminFixtureSuffix(t)
+	actorID := insertAdminFixture(t, ctx, poolA, suffix, "lock-actor", "admin")
+	targetID := insertAdminFixture(t, ctx, poolA, suffix, "lock-target", "production_operator")
+	issueSession := func(pool *pgxpool.Pool, label string) string {
+		t.Helper()
+		token := "lock-session-" + suffix + "-" + label
+		if _, e := pool.Exec(ctx, `INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,expires_at,authentication_level) VALUES($1,$2,$3,now()+interval '1 hour','mfa')`, targetID, app.Hash(token), app.Hash("csrf-"+token)); e != nil {
+			t.Fatalf("insert isolated MFA session fixture: %v", e)
+		}
+		return token
+	}
+	token := issueSession(poolA, "role-change")
+	repoA, repoB := NewAdminRepository(poolA), NewAdminRepository(poolB)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, authErr := repoA.GetSession(ctx, app.Hash(token))
+		results <- authErr
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, updateErr := repoB.UpdateInternalUser(ctx, targetID, "production_manager", "active", actorID)
+		results <- updateErr
+	}()
+	close(start)
+	wg.Wait()
+	close(results)
+	for result := range results {
+		if result != nil && !errors.Is(result, app.ErrUnauthorized) {
+			t.Fatalf("concurrent authentication/role-change error: %v", result)
+		}
+	}
+	if _, err = repoA.GetSession(ctx, app.Hash(token)); !errors.Is(err, app.ErrUnauthorized) {
+		t.Fatalf("role change did not revoke prior-role session: %v", err)
+	}
+
+	token = issueSession(poolA, "explicit-revoke")
+	sessionID := sessionIDForToken(t, ctx, poolA, app.Hash(token))
+	var revokeWG sync.WaitGroup
+	revokeStart := make(chan struct{})
+	revokeResults := make(chan error, 2)
+	revokeWG.Add(2)
+	go func() {
+		defer revokeWG.Done()
+		<-revokeStart
+		revokeResults <- repoA.RevokeSession(ctx, sessionID)
+	}()
+	go func() {
+		defer revokeWG.Done()
+		<-revokeStart
+		revokeResults <- repoB.ResetInternalUserPassword(ctx, targetID, "test-only-password-hash", actorID)
+	}()
+	close(revokeStart)
+	revokeWG.Wait()
+	close(revokeResults)
+	for result := range revokeResults {
+		if result != nil {
+			t.Fatalf("concurrent session revoke/password reset: %v", result)
+		}
+	}
+	if _, err = repoA.GetSession(ctx, app.Hash(token)); !errors.Is(err, app.ErrUnauthorized) {
+		t.Fatalf("revoked session remained valid after concurrent reset: %v", err)
+	}
+}
+
+func sessionIDForToken(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tokenHash string) string {
+	t.Helper()
+	var id string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM admin_sessions WHERE token_hash=$1`, tokenHash).Scan(&id); err != nil {
+		t.Fatal("find isolated admin session fixture:", err)
+	}
+	return id
 }

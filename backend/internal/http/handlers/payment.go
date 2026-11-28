@@ -1,13 +1,11 @@
 package handlers
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	customerapp "example.com/loja-3d/backend/internal/application/customer"
 	paymentapp "example.com/loja-3d/backend/internal/application/payment"
 	domain "example.com/loja-3d/backend/internal/domain/payment"
-	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -15,12 +13,17 @@ import (
 )
 
 type PaymentHandler struct {
-	payments  *paymentapp.Service
-	customers *customerapp.Service
+	payments     *paymentapp.Service
+	customers    *customerapp.Service
+	webhookInbox *paymentapp.WebhookInboxService
 }
 
-func NewPaymentHandler(p *paymentapp.Service, c *customerapp.Service) *PaymentHandler {
-	return &PaymentHandler{p, c}
+func NewPaymentHandler(p *paymentapp.Service, c *customerapp.Service, inbox ...*paymentapp.WebhookInboxService) *PaymentHandler {
+	handler := &PaymentHandler{payments: p, customers: c}
+	if len(inbox) > 0 {
+		handler.webhookInbox = inbox[0]
+	}
+	return handler
 }
 func paymentError(w http.ResponseWriter, e error) {
 	switch {
@@ -129,46 +132,54 @@ func (h *PaymentHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 		Type   string          `json:"type"`
 		Action string          `json:"action"`
 		Data   struct {
-			ID string `json:"id"`
+			ID json.RawMessage `json:"id"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(raw, &b) != nil {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil || envelope == nil || json.Unmarshal(raw, &b) != nil {
 		http.Error(w, "invalid webhook", 400)
 		return
 	}
-	dataID := r.URL.Query().Get("data.id")
-	if dataID == "" {
-		dataID = r.URL.Query().Get("data_id")
-	}
-	if dataID == "" {
-		dataID = b.Data.ID
-	}
-	if dataID == "" || b.Data.ID != "" && b.Data.ID != dataID {
+	queryIDs, exists := r.URL.Query()["data.id"]
+	if !exists || len(queryIDs) != 1 || queryIDs[0] == "" || strings.TrimSpace(queryIDs[0]) != queryIDs[0] {
 		http.Error(w, "invalid webhook", 400)
 		return
 	}
-	eventID := strings.Trim(strings.TrimSpace(string(b.ID)), "\"")
-	if eventID == "" || eventID == "null" {
-		// Orders webhooks do not always include a top-level event ID. A digest of
-		// the signed payload is stable across retries, unlike X-Request-Id, and
-		// therefore preserves idempotent processing.
-		eventID = fmt.Sprintf("payload-%x", sha256.Sum256(raw))
+	dataID := queryIDs[0]
+	if len(b.Data.ID) > 0 {
+		var bodyDataID string
+		if json.Unmarshal(b.Data.ID, &bodyDataID) != nil || bodyDataID == "" || bodyDataID != dataID {
+			http.Error(w, "invalid webhook", 400)
+			return
+		}
 	}
-	eventType := b.Action
+	var notificationID string
+	if len(b.ID) > 0 && string(b.ID) != "null" {
+		_ = json.Unmarshal(b.ID, &notificationID)
+	}
+	eventType := strings.TrimSpace(b.Action)
 	if eventType == "" {
-		eventType = b.Type
+		eventType = strings.TrimSpace(b.Type)
 	}
-	if eventID == "" || eventType == "" {
-		http.Error(w, "invalid webhook", 400)
+	if h.webhookInbox == nil {
+		http.Error(w, "webhook inbox unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	e = h.payments.Webhook(r.Context(), domain.Webhook{EventID: eventID, EventType: eventType, ExternalPaymentID: dataID, RequestID: r.Header.Get("X-Request-Id"), Signature: r.Header.Get("X-Signature"), Payload: raw})
+	created, e := h.webhookInbox.Receive(r.Context(), domain.Webhook{EventID: notificationID, EventType: eventType, ExternalPaymentID: dataID, RequestID: r.Header.Get("X-Request-Id"), Signature: r.Header.Get("X-Signature"), Payload: raw})
 	if errors.Is(e, paymentapp.ErrInvalidWebhook) {
 		http.Error(w, "invalid signature", 401)
 		return
 	}
+	if errors.Is(e, paymentapp.ErrWebhookIdentityConflict) {
+		http.Error(w, "webhook identity conflict", http.StatusConflict)
+		return
+	}
 	if e != nil {
 		http.Error(w, "processing failed", 503)
+		return
+	}
+	if created {
+		w.WriteHeader(http.StatusCreated)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

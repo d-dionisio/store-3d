@@ -197,3 +197,7 @@ A matriz 10.10.2.4.4 não capturou status/corpos das requisições SSR Next.js�
 
 Os defeitos de overflow em 820×1180 foram corrigidos em CSS: o formulário de histórico agora limita os controles e quebra em duas colunas no tablet; o resumo de job usa colunas sem largura mínima implícita e quebra identificadores longos. O Playwright autenticado ainda não foi reexecutado após a correção; veja `docs/evidence/production-visual-homologation.md` e a matriz.
 
+# Payment Webhook Inbox e reconciliação assíncrona (opt-in)
+
+A migration 000029 cria `payment_webhook_inbox` e `payment_webhook_replay_keys`. O endpoint valida HMAC/timestamp e `data.id` antes de persistir envelope e digest atomicamente; `201`/`200` só são respondidos após commit. O processor financeiro opt-in consulta o recurso autenticado no Mercado Pago e reconcilia em uma transação que também finaliza a Inbox. Ele não é iniciado pela API nem habilitado automaticamente em produção. Se não for configurado, os eventos não são reivindicados. A política de expiração de chaves de replay continua pendente e as chaves permanecem sem expiração. Detalhes e evidências: [payment-webhook-inbox.md](payment-webhook-inbox.md).
+

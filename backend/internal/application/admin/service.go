@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	domain "example.com/loja-3d/backend/internal/domain/admin"
 	"golang.org/x/crypto/bcrypt"
 	"strings"
-	"time"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
@@ -23,7 +21,6 @@ var ErrLastAdmin = errors.New("last active administrator")
 type Repository interface {
 	FindUserByEmail(context.Context, string) (domain.User, error)
 	RecordLoginFailure(context.Context, string, string) error
-	CreateSession(context.Context, string, string, string, string, string, time.Time) (domain.Session, error)
 	GetSession(context.Context, string) (domain.Session, error)
 	RevokeSession(context.Context, string) error
 	Audit(context.Context, *string, *string, string, string, string, string, string) error
@@ -67,11 +64,10 @@ func (s *Service) Expire(ctx context.Context, u domain.Session) (int64, error) {
 }
 
 type Service struct {
-	repo       Repository
-	sessionTTL time.Duration
+	repo Repository
 }
 
-func New(repo Repository) *Service { return &Service{repo: repo, sessionTTL: 8 * time.Hour} }
+func New(repo Repository) *Service { return &Service{repo: repo} }
 
 var internalRoles = map[string]bool{"admin": true, "quote_viewer": true, "production_operator": true, "production_manager": true}
 
@@ -129,42 +125,10 @@ func (s *Service) RevokeInternalUserSessions(ctx context.Context, session domain
 	}
 	return s.repo.RevokeInternalUserSessions(ctx, id, session.UserID)
 }
-func randomToken() (string, string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", "", err
-	}
-	raw := hex.EncodeToString(b)
-	return raw, Hash(raw), nil
-}
 func Hash(v string) string { s := sha256.Sum256([]byte(v)); return hex.EncodeToString(s[:]) }
 func ConstantHashEqual(raw, expected string) bool {
 	actual := Hash(raw)
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
-}
-func (s *Service) Login(ctx context.Context, email, password, ip, ua string) (domain.Session, string, string, error) {
-	user, err := s.repo.FindUserByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
-	if err != nil || user.Status != "active" || (user.LockedUntil != nil && user.LockedUntil.After(time.Now())) || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
-		_ = s.repo.RecordLoginFailure(ctx, strings.ToLower(strings.TrimSpace(email)), ip)
-		return domain.Session{}, "", "", ErrUnauthorized
-	}
-	token, tokenHash, err := randomToken()
-	if err != nil {
-		return domain.Session{}, "", "", err
-	}
-	csrf, csrfHash, err := randomToken()
-	if err != nil {
-		return domain.Session{}, "", "", err
-	}
-	session, err := s.repo.CreateSession(ctx, user.ID, tokenHash, csrfHash, ip, ua, time.Now().Add(s.sessionTTL))
-	if err != nil {
-		return domain.Session{}, "", "", err
-	}
-	session.Email = user.Email
-	session.FullName = user.FullName
-	session.Role = user.Role
-	_ = s.repo.Audit(ctx, &user.ID, &session.ID, "admin.login", "session", session.ID, "success", ip)
-	return session, token, csrf, nil
 }
 func (s *Service) Authenticate(ctx context.Context, token string) (domain.Session, error) {
 	if token == "" {

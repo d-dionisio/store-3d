@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,6 +19,36 @@ func NewPool(ctx context.Context, config Config) (*pgxpool.Pool, error) {
 	}
 
 	return NewPoolWithConfig(ctx, config, poolConfig)
+}
+
+type databaseIdentityQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// VerifyRuntimeIdentity confirms the identity effective on a live connection,
+// not merely the parsed DSN. It intentionally reports no raw database errors.
+func VerifyRuntimeIdentity(ctx context.Context, queryer databaseIdentityQueryer, expected DatabaseTarget, appEnv, expectedUser string) error {
+	if queryer == nil || expected.Database == "" || expectedUser == "" {
+		return errors.New("runtime database identity configuration is invalid")
+	}
+	if !isRuntimeRole(expectedUser) || (appEnv == "homologation" && ValidateHomologationRuntimeTarget(expected) != nil) {
+		return errors.New("runtime database target is not approved for this process")
+	}
+	var database, user string
+	var version int
+	if err := queryer.QueryRow(ctx, `SELECT current_database(), current_user, current_setting('server_version_num')::integer`).Scan(&database, &user, &version); err != nil {
+		return errors.New("could not verify runtime database identity")
+	}
+	if database != expected.Database || user != expectedUser || user == "formo3d_test" || version < 170000 || version >= 180000 {
+		return errors.New("effective PostgreSQL identity is not approved for this process")
+	}
+	if appEnv == "homologation" && database != expected.Database {
+		return errors.New("homologation process connected to an unexpected database")
+	}
+	if appEnv == "production" && database == "loja_3d_test" {
+		return errors.New("production process connected to a homologation database")
+	}
+	return nil
 }
 
 // BuildPoolConfig parses and applies the exact configuration passed to pgxpool.

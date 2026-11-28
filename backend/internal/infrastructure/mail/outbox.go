@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"math"
 	mathrand "math/rand/v2"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -154,6 +155,63 @@ func (o *Outbox) EnqueueTx(ctx context.Context, tx pgx.Tx, to, kind string, data
 	}
 	return e
 }
+
+var fixtureUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+const runOwnedClaimQuery = `WITH quota_lock AS (SELECT pg_advisory_xact_lock(1280269391)), candidates AS (
+	SELECT e.id FROM email_outbox e CROSS JOIN quota_lock
+	WHERE e.id=ANY($1::uuid[]) AND e.idempotency_key LIKE $2 || '%'
+	AND e.expires_at>now()
+	AND ((e.status IN('pending','retry') AND e.next_attempt_at<=now() AND e.attempts<8)
+	 OR (e.status='processing' AND (e.locked_at IS NULL OR e.locked_at<now()-interval '5 minutes') AND e.attempts<8))
+	AND NOT EXISTS(SELECT 1 FROM email_suppressions s WHERE s.recipient_hash=e.recipient_hash)
+	AND (SELECT count(*) FROM email_outbox WHERE (provider_message_id IS NOT NULL AND processed_at>=date_trunc('day',now())) OR (status='processing' AND locked_at>=date_trunc('day',now())))<100
+	ORDER BY e.created_at FOR UPDATE OF e SKIP LOCKED
+) UPDATE email_outbox e SET status='processing',locked_at=now(),attempts=attempts+1 FROM candidates c WHERE e.id=c.id
+RETURNING e.id,e.message_type,e.idempotency_key,e.payload_ciphertext,e.key_version,e.attempts,e.expires_at`
+
+// EnqueueRunOwned creates a synthetic message in an execution-specific
+// idempotency namespace and returns its row ID. Production enqueue paths do
+// not use this method; it is intended for disposable privilege-test journeys.
+func (o *Outbox) EnqueueRunOwned(ctx context.Context, runID, to, kind string, data TemplateData) (string, error) {
+	if o == nil || o.pool == nil || o.cipher == nil || !fixtureUUIDPattern.MatchString(runID) || ValidateAddress(to) != nil || kind == "" || len(kind) > 80 {
+		return "", errors.New("run-owned outbox fixture request is invalid")
+	}
+	payload, err := json.Marshal(Payload{to, kind, data})
+	if err != nil {
+		return "", errors.New("run-owned outbox fixture payload is invalid")
+	}
+	encrypted, err := o.cipher.encrypt(payload)
+	for i := range payload {
+		payload[i] = 0
+	}
+	if err != nil {
+		return "", errors.New("run-owned outbox fixture encryption failed")
+	}
+	key := runOwnedIdempotencyKey(runID, to, kind, data)
+	tx, err := o.pool.Begin(ctx)
+	if err != nil {
+		return "", errors.New("run-owned outbox fixture transaction failed")
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	err = tx.QueryRow(ctx, `INSERT INTO email_outbox(message_type,recipient_hash,payload_ciphertext,key_version,idempotency_key,expires_at) VALUES($1,$2,$3,$4,$5,now()+make_interval(secs=>$6)) ON CONFLICT(idempotency_key) DO NOTHING RETURNING id::text`, kind, hash(to), encrypted, o.cipher.Version, key, int64(LinkExpiry(kind).Seconds())).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `SELECT id::text FROM email_outbox WHERE idempotency_key=$1 AND message_type=$2 AND recipient_hash=$3`, key, kind, hash(to)).Scan(&id)
+	}
+	if err != nil {
+		return "", errors.New("run-owned outbox fixture could not be persisted")
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return "", errors.New("run-owned outbox fixture commit failed")
+	}
+	return id, nil
+}
+
+func runOwnedIdempotencyKey(runID, to, kind string, data TemplateData) string {
+	content := hash(to + "|" + data.Link + "|" + data.Reference + "|" + data.Status + "|" + data.Decision)
+	return "privilege-test/" + runID + "/" + kind + "/" + content
+}
 func (o *Outbox) CancelPendingTx(ctx context.Context, tx pgx.Tx, to, kind string) error {
 	_, e := tx.Exec(ctx, `UPDATE email_outbox SET status='expired',processed_at=now(),locked_at=NULL,last_error_code='superseded' WHERE recipient_hash=$1 AND message_type=$2 AND status IN('pending','retry')`, hash(to), kind)
 	return e
@@ -180,6 +238,83 @@ type Item struct {
 	KeyVersion            int16
 	Attempts              int
 	ExpiresAt             time.Time
+}
+
+type RunOwnedState struct {
+	Status, ProviderMessageID, LastErrorCode string
+	Attempts                                 int
+}
+
+// RunOwnedMessageState returns only operational state for a message in the
+// caller's explicit test-run namespace. It never returns encrypted payload.
+func (o *Outbox) RunOwnedMessageState(ctx context.Context, runID, id string) (RunOwnedState, error) {
+	if o == nil || o.pool == nil || !fixtureUUIDPattern.MatchString(runID) || !fixtureUUIDPattern.MatchString(id) {
+		return RunOwnedState{}, errors.New("run-owned outbox state request is invalid")
+	}
+	var state RunOwnedState
+	err := o.pool.QueryRow(ctx, `SELECT status,attempts,coalesce(provider_message_id,''),coalesce(last_error_code,'') FROM email_outbox WHERE id=$1::uuid AND idempotency_key LIKE $2 || '%'`, id, "privilege-test/"+runID+"/").Scan(&state.Status, &state.Attempts, &state.ProviderMessageID, &state.LastErrorCode)
+	if err != nil {
+		return RunOwnedState{}, errors.New("run-owned outbox state is unavailable")
+	}
+	return state, nil
+}
+
+func (o *Outbox) RunOwnedProviderMessageExists(ctx context.Context, runID, providerMessageID string) (bool, error) {
+	if o == nil || o.pool == nil || !fixtureUUIDPattern.MatchString(runID) || providerMessageID == "" || len(providerMessageID) > 128 {
+		return false, errors.New("run-owned provider message lookup is invalid")
+	}
+	var exists bool
+	err := o.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM email_outbox WHERE provider_message_id=$1 AND idempotency_key LIKE $2 || '%')`, providerMessageID, "privilege-test/"+runID+"/").Scan(&exists)
+	if err != nil {
+		return false, errors.New("run-owned provider message lookup failed")
+	}
+	return exists, nil
+}
+
+// ClaimRunOwned claims only the explicit row IDs created in a run's unique
+// namespace. It preserves Claim's eligibility, suppression, daily quota,
+// transaction and SKIP LOCKED semantics without touching unrelated rows.
+func (o *Outbox) ClaimRunOwned(ctx context.Context, runID string, ids []string) ([]Item, error) {
+	if o == nil || o.pool == nil || !fixtureUUIDPattern.MatchString(runID) || len(ids) == 0 || len(ids) > 100 {
+		return nil, errors.New("run-owned outbox claim request is invalid")
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if !fixtureUUIDPattern.MatchString(id) {
+			return nil, errors.New("run-owned outbox claim ID is invalid")
+		}
+		if _, exists := seen[id]; exists {
+			return nil, errors.New("run-owned outbox claim contains duplicate IDs")
+		}
+		seen[id] = struct{}{}
+	}
+	tx, err := o.pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.New("run-owned outbox claim transaction failed")
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, runOwnedClaimQuery, ids, "privilege-test/"+runID+"/")
+	if err != nil {
+		return nil, errors.New("run-owned outbox claim failed")
+	}
+	items := make([]Item, 0, len(ids))
+	for rows.Next() {
+		var item Item
+		if err = rows.Scan(&item.ID, &item.Kind, &item.Idempotency, &item.Ciphertext, &item.KeyVersion, &item.Attempts, &item.ExpiresAt); err != nil {
+			rows.Close()
+			return nil, errors.New("run-owned outbox claim result is invalid")
+		}
+		items = append(items, item)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, errors.New("run-owned outbox claim result is incomplete")
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, errors.New("run-owned outbox claim commit failed")
+	}
+	return items, nil
 }
 
 func (o *Outbox) Claim(ctx context.Context, limit int) ([]Item, error) {

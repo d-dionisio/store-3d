@@ -28,6 +28,10 @@ func validateWorkerEnvironment(appEnv string) (string, error) {
 	}
 }
 
+func loadWorkerDatabaseConfig(getenv func(string) string) (postgres.Config, error) {
+	return postgres.LoadConfigFromLookup("EMAIL_WORKER_DATABASE_URL", getenv)
+}
+
 func loadDeliveryConfig(getenv func(string) string) (deliveryConfig, error) {
 	if getenv("EMAIL_PROVIDER") != "resend" || strings.TrimSpace(getenv("EMAIL_DELIVERY_ENABLED")) != "true" {
 		return deliveryConfig{}, errors.New("external email delivery is not explicitly enabled")
@@ -80,10 +84,13 @@ func prepareWorkerDatabase(appEnv string, databaseConfig postgres.Config) (*pgxp
 		return nil, target, "rejected", errors.New("invalid database configuration")
 	}
 	if appEnv == "homologation" {
-		if err = postgres.ValidateHomologationPoolConfig(poolConfig); err != nil {
-			return nil, target, "rejected", errors.New("homologation database target rejected")
+		if err = postgres.ValidateRuntimePoolConfig(poolConfig, appEnv, "formo3d_email_worker"); err != nil {
+			return nil, target, "rejected", errors.New("email worker database target rejected")
 		}
 		return poolConfig, target, "approved", nil
+	}
+	if err = postgres.ValidateRuntimePoolConfig(poolConfig, appEnv, "formo3d_email_worker"); err != nil {
+		return nil, target, "rejected", errors.New("email worker database target rejected")
 	}
 	return poolConfig, target, "not_required", nil
 }
@@ -94,10 +101,11 @@ type databaseIdentityReader interface {
 
 func verifyWorkerDatabaseIdentity(ctx context.Context, reader databaseIdentityReader, expected postgres.DatabaseTarget) error {
 	var database, user string
-	if err := reader.QueryRow(ctx, `SELECT current_database(), current_user`).Scan(&database, &user); err != nil {
+	var version int
+	if err := reader.QueryRow(ctx, `SELECT current_database(), current_user, current_setting('server_version_num')::integer`).Scan(&database, &user, &version); err != nil {
 		return errors.New("could not verify connected database identity")
 	}
-	if database != expected.Database || user != expected.User {
+	if database != expected.Database || user != expected.User || user != "formo3d_email_worker" || user == "formo3d_test" || version < 170000 || version >= 180000 {
 		return errors.New("connected database identity differs from validated target")
 	}
 	return nil

@@ -1,0 +1,97 @@
+user www-data;
+worker_processes 1;
+pid /run/nginx-observer/nginx.pid;
+error_log /dev/null crit;
+
+events {
+    worker_connections 32;
+}
+
+http {
+    default_type application/octet-stream;
+    server_tokens off;
+
+    # Apply resource limits to the default TLS vhost too, not only to the
+    # expected hostname. Unknown hosts/routes are rejected but remain public.
+    client_max_body_size 64k;
+    client_body_buffer_size 64k;
+    client_body_in_file_only off;
+    client_body_temp_path /run/nginx-observer/body 1 2;
+    client_header_timeout 5s;
+    client_body_timeout 10s;
+    send_timeout 10s;
+    keepalive_timeout 10s;
+
+    # Candidate experiment limits: retry deliveries are normally sparse; the
+    # burst accommodates a small number of manual resends. Adjust only after
+    # confirming the planned experiment and provider retry characteristics.
+    limit_req_zone $binary_remote_addr zone=observer_per_ip:1m rate=1r/s;
+    limit_req_zone $server_name zone=observer_global:1m rate=2r/m;
+    limit_conn_zone $binary_remote_addr zone=observer_ip_connections:1m;
+    limit_conn_zone $server_name zone=observer_global_connections:1m;
+    limit_req_status 429;
+    limit_req_log_level error;
+    limit_conn_status 429;
+
+    # Unknown SNI/Host receives no application route. A valid certificate is
+    # still required for this default TLS virtual host.
+    server {
+        listen 443 ssl default_server;
+        server_name _;
+
+        ssl_certificate     /etc/letsencrypt/live/OBSERVER_HOSTNAME/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/OBSERVER_HOSTNAME/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_tickets off;
+        ssl_session_cache off;
+
+        access_log off;
+        limit_req zone=observer_per_ip burst=5 nodelay;
+        limit_req zone=observer_global burst=5 nodelay;
+        limit_conn observer_ip_connections 4;
+        limit_conn observer_global_connections 8;
+        location / { return 404; }
+    }
+
+    server {
+        listen 443 ssl;
+        server_name OBSERVER_HOSTNAME;
+
+        ssl_certificate     /etc/letsencrypt/live/OBSERVER_HOSTNAME/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/OBSERVER_HOSTNAME/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_prefer_server_ciphers off;
+        ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384';
+        ssl_session_tickets off;
+        ssl_session_cache off;
+
+        # Deliberately no access log. Error-level request diagnostics are
+        # discarded too, because Nginx error messages may include request URI.
+        access_log off;
+        error_log /dev/null crit;
+
+        limit_req zone=observer_per_ip burst=5 nodelay;
+        limit_req zone=observer_global burst=5 nodelay;
+        limit_conn observer_ip_connections 4;
+        limit_conn observer_global_connections 8;
+
+        location = /webhooks/mercado-pago {
+            if ($request_method != POST) { return 405; }
+
+            proxy_pass http://127.0.0.1:8090;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_max_temp_file_size 0;
+            proxy_connect_timeout 2s;
+            proxy_send_timeout 8s;
+            proxy_read_timeout 12s;
+            add_header Cache-Control "no-store" always;
+        }
+
+        location / { return 404; }
+    }
+}

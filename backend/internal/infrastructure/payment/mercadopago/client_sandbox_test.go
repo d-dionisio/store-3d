@@ -22,7 +22,7 @@ func TestSandboxPIX(t *testing.T) {
 	if token == "" || secret == "" {
 		t.Fatal("sandbox token and webhook secret are required")
 	}
-	client, err := New("https://api.mercadopago.com", token, secret, &http.Client{Timeout: 10 * time.Second})
+	client, err := New("https://api.mercadopago.com", token, secret, &http.Client{Timeout: 10 * time.Second}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestSandboxCard(t *testing.T) {
 	if token == "" || access == "" || secret == "" {
 		t.Fatal("sandbox card token, access token and webhook secret are required")
 	}
-	client, err := New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second})
+	client, err := New("https://api.mercadopago.com", access, secret, &http.Client{Timeout: 15 * time.Second}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

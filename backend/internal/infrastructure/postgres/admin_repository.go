@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"time"
 )
 
 type AdminRepository struct {
@@ -34,25 +33,88 @@ func (r *AdminRepository) RecordLoginFailure(ctx context.Context, email, ip stri
 	_ = r.Audit(ctx, nil, nil, "admin.login", "session", "", "denied", ip)
 	return err
 }
-func (r *AdminRepository) CreateSession(ctx context.Context, userID, tokenHash, csrfHash, ip, ua string, expires time.Time) (domain.Session, error) {
-	var s domain.Session
-	err := r.pool.QueryRow(ctx, `WITH reset AS (UPDATE admin_users SET failed_login_attempts=0,locked_until=NULL,last_login_at=now() WHERE id=$1) INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at) VALUES($1,$2,$3,nullif($4,'')::inet,left($5,500),$6) RETURNING id,admin_user_id,expires_at`, userID, tokenHash, csrfHash, ip, ua, expires).Scan(&s.ID, &s.UserID, &s.ExpiresAt)
-	return s, err
+func lockAdminUser(ctx context.Context, tx pgx.Tx, id string) error {
+	var found string
+	err := tx.QueryRow(ctx, `SELECT id FROM admin_users WHERE id=$1 FOR UPDATE`, id).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.ErrNotFound
+	}
+	return err
 }
+
+// lockAdminSessions acquires session row locks in a deterministic order. Callers
+// must lock the owning admin_users row first in the same transaction.
+func lockAdminSessions(ctx context.Context, tx pgx.Tx, adminID string) error {
+	rows, err := tx.Query(ctx, `SELECT id FROM admin_sessions WHERE admin_user_id=$1 ORDER BY id FOR UPDATE`, adminID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sessionID string
+		if err = rows.Scan(&sessionID); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (r *AdminRepository) GetSession(ctx context.Context, tokenHash string) (domain.Session, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	defer tx.Rollback(ctx)
+	// Discover the identity without locking, then serialize authentication with
+	// role changes/revocation using admin_users -> admin_sessions ordering.
+	var adminID string
+	if err = tx.QueryRow(ctx, `SELECT admin_user_id FROM admin_sessions WHERE token_hash=$1`, tokenHash).Scan(&adminID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Session{}, app.ErrUnauthorized
+		}
+		return domain.Session{}, err
+	}
+	if err = lockAdminUser(ctx, tx, adminID); err != nil {
+		return domain.Session{}, app.ErrUnauthorized
+	}
 	var s domain.Session
-	err := r.pool.QueryRow(ctx, `SELECT s.id,s.admin_user_id,u.email,u.full_name,u.role,s.csrf_token_hash,s.authentication_level,s.expires_at FROM admin_sessions s JOIN admin_users u ON u.id=s.admin_user_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND s.authentication_level='mfa' AND u.status='active'`, tokenHash).Scan(&s.ID, &s.UserID, &s.Email, &s.FullName, &s.Role, &s.CSRFHash, &s.AuthenticationLevel, &s.ExpiresAt)
+	err = tx.QueryRow(ctx, `SELECT s.id,s.admin_user_id,u.email,u.full_name,u.role,s.csrf_token_hash,s.authentication_level,s.expires_at FROM admin_sessions s JOIN admin_users u ON u.id=s.admin_user_id WHERE s.token_hash=$1 AND s.admin_user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now() AND s.authentication_level='mfa' AND u.status='active' FOR UPDATE OF s`, tokenHash, adminID).Scan(&s.ID, &s.UserID, &s.Email, &s.FullName, &s.Role, &s.CSRFHash, &s.AuthenticationLevel, &s.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, app.ErrUnauthorized
 	}
-	if err == nil {
-		_, _ = r.pool.Exec(ctx, `UPDATE admin_sessions SET last_seen_at=now() WHERE id=$1`, s.ID)
+	if err != nil {
+		return s, err
 	}
-	return s, err
+	if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET last_seen_at=now() WHERE id=$1`, s.ID); err != nil {
+		return domain.Session{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return domain.Session{}, err
+	}
+	return s, nil
 }
 func (r *AdminRepository) RevokeSession(ctx context.Context, id string) error {
-	_, err := r.pool.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1`, id)
-	return err
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var adminID string
+	if err = tx.QueryRow(ctx, `SELECT admin_user_id FROM admin_sessions WHERE id=$1`, id).Scan(&adminID); errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err = lockAdminUser(ctx, tx, adminID); err != nil {
+		return err
+	}
+	if err = lockAdminSessions(ctx, tx, adminID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1 AND admin_user_id=$2`, id, adminID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 func (r *AdminRepository) ListInternalUsers(ctx context.Context) ([]domain.InternalUser, error) {
 	rows, err := r.pool.Query(ctx, `SELECT u.id,u.email,u.full_name,u.role,u.status,u.last_login_at,u.created_at,u.updated_at,
@@ -128,8 +190,14 @@ func (r *AdminRepository) UpdateInternalUser(ctx context.Context, id, role, stat
 	if err != nil {
 		return user, err
 	}
-	if status != "active" {
+	if status != "active" || role != previousRole {
+		if err = lockAdminSessions(ctx, tx, id); err != nil {
+			return user, err
+		}
 		if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1 AND revoked_at IS NULL`, id); err != nil {
+			return user, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE auth_challenges SET consumed_at=coalesce(consumed_at,now()) WHERE admin_user_id=$1 AND consumed_at IS NULL`, id); err != nil {
 			return user, err
 		}
 	}
@@ -147,6 +215,9 @@ func (r *AdminRepository) ResetInternalUserPassword(ctx context.Context, id, pas
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockAdminUser(ctx, tx, id); err != nil {
+		return err
+	}
 	result, err := tx.Exec(ctx, `UPDATE admin_users SET password_hash=$2,failed_login_attempts=0,locked_until=NULL,updated_at=now() WHERE id=$1`, id, passwordHash)
 	if err != nil {
 		return err
@@ -154,7 +225,13 @@ func (r *AdminRepository) ResetInternalUserPassword(ctx context.Context, id, pas
 	if result.RowsAffected() == 0 {
 		return app.ErrNotFound
 	}
+	if err = lockAdminSessions(ctx, tx, id); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1 AND revoked_at IS NULL`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE auth_challenges SET consumed_at=coalesce(consumed_at,now()) WHERE admin_user_id=$1 AND consumed_at IS NULL`, id); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO admin_audit_events(admin_user_id,action,resource_type,resource_id,outcome) VALUES($1,'admin_user.password_reset','admin_user',$2,'success')`, actorID, id); err != nil {
@@ -168,16 +245,18 @@ func (r *AdminRepository) RevokeInternalUserSessions(ctx context.Context, id, ac
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockAdminUser(ctx, tx, id); err != nil {
+		return err
+	}
+	if err = lockAdminSessions(ctx, tx, id); err != nil {
+		return err
+	}
 	result, err := tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at=coalesce(revoked_at,now()) WHERE admin_user_id=$1 AND revoked_at IS NULL`, id)
 	if err != nil {
 		return err
 	}
-	var exists bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM admin_users WHERE id=$1)`, id).Scan(&exists); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE auth_challenges SET consumed_at=coalesce(consumed_at,now()) WHERE admin_user_id=$1 AND consumed_at IS NULL`, id); err != nil {
 		return err
-	}
-	if !exists {
-		return app.ErrNotFound
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO admin_audit_events(admin_user_id,action,resource_type,resource_id,outcome,metadata) VALUES($1,'admin_user.sessions_revoke','admin_user',$2,'success',jsonb_build_object('revoked',$3::bigint))`, actorID, id, result.RowsAffected()); err != nil {
 		return err

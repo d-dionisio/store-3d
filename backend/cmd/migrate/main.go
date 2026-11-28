@@ -17,9 +17,9 @@ func main() {
 		fail("usage: go run ./cmd/migrate <up|down|version> [steps]")
 	}
 
-	databaseURL := os.Getenv("DATABASE_URL")
-	if databaseURL == "" {
-		fail("DATABASE_URL is required")
+	databaseURL, configErr := migrationURL(os.Getenv)
+	if configErr != nil {
+		fail(configErr.Error())
 	}
 	migrationsPath := os.Getenv("MIGRATIONS_PATH")
 	if migrationsPath == "" {

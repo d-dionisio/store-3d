@@ -41,37 +41,30 @@ func main() {
 	host := envOrDefault("HTTP_HOST", "127.0.0.1")
 	frontendOrigin := envOrDefault("FRONTEND_ORIGIN", "http://localhost:3000")
 	appEnv := envOrDefault("APP_ENV", "development")
-	databaseConfig, err := postgres.LoadConfig()
+	databases, err := loadAPIDatabases(appEnv, os.Getenv)
 	if err != nil {
+		slog.Error("API database configuration rejected", "reason", err.Error())
+		os.Exit(1)
+	}
+	var pools poolSet
+	openPool := func(database namedDatabase) *pgxpool.Pool {
+		pool, openErr := openVerifiedAPIPool(context.Background(), database, appEnv)
+		if openErr != nil {
+			pools.Close()
+			slog.Error("API database identity or connection rejected", "dsn_env", database.env, "reason", openErr.Error())
+			os.Exit(1)
+		}
+		pools = append(pools, pool)
 		if appEnv == "homologation" {
-			slog.Error("database startup attestation", "app_env", appEnv, "database_host", "", "database_port", 0, "database_name", "", "database_user", "", "guard_result", "rejected")
-			slog.Error("invalid database configuration")
-			os.Exit(1)
+			slog.Info("API database startup attestation", "app_env", appEnv, "dsn_env", database.env, "database_host", database.target.Host, "database_port", database.target.Port, "database_name", database.target.Database, "database_user", database.target.User, "guard_result", "approved", "identity_result", "verified")
 		}
-		slog.Error("invalid database configuration", "error", err)
-		os.Exit(1)
+		return pool
 	}
-	poolConfig, databaseTarget, guardResult, err := prepareDatabase(appEnv, databaseConfig)
-	if appEnv == "homologation" {
-		if err != nil {
-			slog.Error("database startup attestation", "app_env", appEnv, "database_host", databaseTarget.Host, "database_port", databaseTarget.Port, "database_name", databaseTarget.Database, "database_user", databaseTarget.User, "guard_result", "rejected")
-			slog.Error("homologation database target rejected", "reason", err.Error())
-			os.Exit(1)
-		}
-		slog.Info("database startup attestation", "app_env", appEnv, "database_host", databaseTarget.Host, "database_port", databaseTarget.Port, "database_name", databaseTarget.Database, "database_user", databaseTarget.User, "guard_result", guardResult)
-	} else if err != nil {
-		slog.Error("database initialization failed")
-		os.Exit(1)
-	}
-
-	pool, err := postgres.NewPoolWithConfig(context.Background(), databaseConfig, poolConfig)
-	if err != nil {
-		// Connection errors can contain endpoint metadata. Keep startup logs free of DSN details.
-		slog.Error("database initialization failed")
-		os.Exit(1)
-	}
-	defer pool.Close()
-	databaseHealth := postgres.NewHealth(pool, databaseConfig.ConnectTimeout)
+	pool := openPool(databases.general)
+	paymentPool := openPool(databases.payment)
+	webhookPool := openPool(databases.webhook)
+	defer pools.Close()
+	databaseHealth := postgres.NewHealth(pool, databases.general.config.ConnectTimeout)
 	catalogRepository := postgres.NewCatalogRepository(pool)
 	catalogHandler := handlers.NewCatalogHandler(
 		catalogapp.NewListProducts(catalogRepository),
@@ -177,9 +170,8 @@ func main() {
 	}
 	shippingService := shippingapp.New(shippingRepository, shippingProvider, os.Getenv("MELHOR_ENVIO_ORIGIN_POSTAL_CODE"), quoteTTL)
 	shippingHandler := handlers.NewShippingHandler(shippingService, customerService, adminapp.New(adminRepository))
-	paymentRepository := postgres.NewPaymentRepository(pool)
-	paymentRepository.SetEmailOutbox(emailOutbox)
 	var paymentProvider paymentapp.Provider = mercadopago.Unavailable{}
+	var webhookAuthenticator paymentapp.WebhookAuthenticator = mercadopago.Unavailable{}
 	mpEnvironment := envOrDefault("MERCADO_PAGO_ENVIRONMENT", "sandbox")
 	mpTokenKey, mpSecretKey := "MERCADO_PAGO_SANDBOX_ACCESS_TOKEN", "MERCADO_PAGO_SANDBOX_WEBHOOK_SECRET"
 	if mpEnvironment == "production" {
@@ -189,9 +181,24 @@ func main() {
 	if parseErr != nil || mpTimeout <= 0 {
 		mpTimeout = 8 * time.Second
 	}
-	mpClient, mpErr := mercadopago.New("https://api.mercadopago.com", os.Getenv(mpTokenKey), os.Getenv(mpSecretKey), &http.Client{Timeout: mpTimeout})
-	if mpErr == nil {
+	mpClient, mpConfigured, mpErr := newMercadoPagoProvider(
+		os.Getenv(mpTokenKey),
+		os.Getenv(mpSecretKey),
+		mpTimeout,
+		os.Getenv("MERCADO_PAGO_WEBHOOK_SIGNATURE_TOLERANCE"),
+	)
+	if mpErr != nil {
+		slog.Error("Mercado Pago configuration is invalid")
+		os.Exit(1)
+	}
+	if mpConfigured {
 		paymentProvider = mpClient
+		authenticator, ok := mpClient.(paymentapp.WebhookAuthenticator)
+		if !ok {
+			slog.Error("Mercado Pago provider does not support webhook authentication")
+			os.Exit(1)
+		}
+		webhookAuthenticator = authenticator
 	} else {
 		slog.Warn("Mercado Pago is not configured; payments are unavailable", "environment", mpEnvironment)
 	}
@@ -199,8 +206,9 @@ func main() {
 	if parseErr != nil || mpTTL <= 0 {
 		mpTTL = 30 * time.Minute
 	}
-	paymentService := paymentapp.New(paymentRepository, paymentProvider, mpTTL)
-	paymentHandler := handlers.NewPaymentHandler(paymentService, customerService)
+	paymentService := paymentapp.New(postgres.NewPaymentCommandRepository(paymentPool), paymentProvider, mpTTL)
+	webhookInboxService := paymentapp.NewWebhookInboxService(webhookAuthenticator, postgres.NewPaymentWebhookIngressRepository(webhookPool))
+	paymentHandler := handlers.NewPaymentHandler(paymentService, customerService, webhookInboxService)
 	productionRepository := postgres.NewProductionRepository(pool)
 	productionService := productionapp.New(productionRepository)
 	productionService.SetPlanningRepository(productionRepository)
@@ -224,10 +232,7 @@ func main() {
 	productionHandler := handlers.NewProductionHandler(productionService, adminService)
 	productionHandler.SetIdentityService(identityService)
 
-	baseHandler := apihttp.NewHandlerCompleteWithProduction(frontendOrigin, databaseHealth, catalogHandler, quoteHandler, adminHandler, customerHandler, shippingHandler, paymentHandler, productionHandler, editorialHandler)
-	rootHandler := http.NewServeMux()
-	rootHandler.HandleFunc("POST /api/v1/webhooks/resend", mail.ResendWebhook(pool, os.Getenv("RESEND_WEBHOOK_SECRET")))
-	rootHandler.Handle("/", baseHandler)
+	rootHandler := apihttp.NewRootHandler(frontendOrigin, databaseHealth, catalogHandler, quoteHandler, adminHandler, customerHandler, shippingHandler, paymentHandler, productionHandler, mail.ResendWebhook(pool, os.Getenv("RESEND_WEBHOOK_SECRET")), editorialHandler)
 	server := &http.Server{
 		Addr:              net.JoinHostPort(host, port),
 		Handler:           rootHandler,
@@ -267,31 +272,6 @@ func main() {
 	}
 
 	slog.Info("API stopped")
-}
-
-// prepareDatabase parses once, validates the homologation target, then returns
-// the exact pgxpool config that startup will pass to NewPoolWithConfig.
-func prepareDatabase(appEnv string, config postgres.Config) (*pgxpool.Config, postgres.DatabaseTarget, string, error) {
-	if appEnv == "homologation" {
-		if err := postgres.ValidateHomologationDatabaseURL(config.DatabaseURL); err != nil {
-			return nil, postgres.DatabaseTarget{}, "rejected", err
-		}
-	}
-	poolConfig, err := postgres.BuildPoolConfig(config)
-	if err != nil {
-		if appEnv == "homologation" {
-			return nil, postgres.DatabaseTarget{}, "rejected", errors.New("homologation database configuration is invalid")
-		}
-		return nil, postgres.DatabaseTarget{}, "not_applicable", err
-	}
-	target := postgres.TargetFromPoolConfig(poolConfig)
-	if appEnv != "homologation" {
-		return poolConfig, target, "not_applicable", nil
-	}
-	if err := postgres.ValidateHomologationPoolConfig(poolConfig); err != nil {
-		return nil, target, "rejected", err
-	}
-	return poolConfig, target, "approved", nil
 }
 
 func envOrDefault(key, fallback string) string {

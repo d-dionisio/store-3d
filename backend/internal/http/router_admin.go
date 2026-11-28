@@ -28,6 +28,21 @@ func NewHandlerComplete(frontendOrigin string, readiness handlers.ReadinessCheck
 func NewHandlerCompleteWithProduction(frontendOrigin string, readiness handlers.ReadinessChecker, catalog *handlers.CatalogHandler, quotes *handlers.QuoteHandler, admin *handlers.AdminHandler, customer *handlers.CustomerHandler, shipping *handlers.ShippingHandler, payment *handlers.PaymentHandler, production *handlers.ProductionHandler, editorial ...*handlers.EditorialHandler) http.Handler {
 	return newHandler(frontendOrigin, readiness, catalog, quotes, admin, customer, shipping, payment, production, editorial...)
 }
+
+// NewRootHandler composes the same complete application router used by cmd/api
+// with the separately authenticated Resend webhook route. It is also the
+// reusable root for local HTTP tests; callers provide already-composed real
+// handlers rather than a parallel test router.
+func NewRootHandler(frontendOrigin string, readiness handlers.ReadinessChecker, catalog *handlers.CatalogHandler, quotes *handlers.QuoteHandler, admin *handlers.AdminHandler, customer *handlers.CustomerHandler, shipping *handlers.ShippingHandler, payment *handlers.PaymentHandler, production *handlers.ProductionHandler, resendWebhook http.Handler, editorial ...*handlers.EditorialHandler) http.Handler {
+	base := NewHandlerCompleteWithProduction(frontendOrigin, readiness, catalog, quotes, admin, customer, shipping, payment, production, editorial...)
+	root := http.NewServeMux()
+	if resendWebhook != nil {
+		root.Handle("POST /api/v1/webhooks/resend", resendWebhook)
+	}
+	root.Handle("/", base)
+	return root
+}
+
 func newHandler(frontendOrigin string, readiness handlers.ReadinessChecker, catalog *handlers.CatalogHandler, quotes *handlers.QuoteHandler, admin *handlers.AdminHandler, customer *handlers.CustomerHandler, shipping *handlers.ShippingHandler, payment *handlers.PaymentHandler, production *handlers.ProductionHandler, editorial ...*handlers.EditorialHandler) http.Handler {
 	router := http.NewServeMux()
 	router.HandleFunc("GET /api/v1/health", handlers.Health)

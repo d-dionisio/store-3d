@@ -14,11 +14,11 @@ import (
 
 type QuoteHandler struct {
 	service *app.Service
-	limiter *ipLimiter
+	limiter *quoteIPLimiter
 }
 
 func NewQuoteHandler(service *app.Service) *QuoteHandler {
-	return &QuoteHandler{service: service, limiter: newIPLimiter(20, time.Minute)}
+	return &QuoteHandler{service: service, limiter: newQuoteIPLimiter(20, time.Minute)}
 }
 func writeQuoteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -176,7 +176,4 @@ func (l *ipLimiter) Allow(ip string) bool {
 	}
 	l.entries[ip] = append(kept, now)
 	return true
-}
-func clientIP(r *http.Request) string {
-	return r.RemoteAddr
 }

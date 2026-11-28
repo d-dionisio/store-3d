@@ -1,0 +1,29 @@
+services:
+  postgres-privilege-test:
+    image: postgres:17.6
+    restart: "no"
+    container_name: formo3d-postgres-privilege-test
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: formo3d_privilege_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/privilege_test_bootstrap_password
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - privilege_test_postgres_data:/var/lib/postgresql/data
+    secrets:
+      - privilege_test_bootstrap_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 8s
+
+volumes:
+  privilege_test_postgres_data:
+    name: formo3d_postgres_privilege_test_data
+
+secrets:
+  privilege_test_bootstrap_password:
+    file: ${PRIVILEGE_TEST_BOOTSTRAP_PASSWORD_FILE:?must point to an ephemeral local secret file}

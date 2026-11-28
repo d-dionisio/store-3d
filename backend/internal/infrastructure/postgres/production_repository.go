@@ -123,6 +123,24 @@ func scanRun(row pgx.Row) (app.RunView, error) {
 	return v, productionError(err)
 }
 
+// lockJobThenRunTx discovers the parent key without a lock, then acquires the
+// parent and child locks in that stable order for the remainder of the tx.
+func lockJobThenRunTx(ctx context.Context, tx pgx.Tx, runID string) (jobID, jobStatus string, jobVersion, runVersion int64, err error) {
+	err = tx.QueryRow(ctx, `SELECT production_job_id FROM production_runs WHERE id=$1`, runID).Scan(&jobID)
+	if err != nil {
+		return "", "", 0, 0, productionError(err)
+	}
+	err = tx.QueryRow(ctx, `SELECT status,version FROM production_jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&jobStatus, &jobVersion)
+	if err != nil {
+		return "", "", 0, 0, productionError(err)
+	}
+	err = tx.QueryRow(ctx, `SELECT version FROM production_runs WHERE id=$1 AND production_job_id=$2 FOR UPDATE`, runID, jobID).Scan(&runVersion)
+	if err != nil {
+		return "", "", 0, 0, productionError(err)
+	}
+	return jobID, jobStatus, jobVersion, runVersion, nil
+}
+
 const runSelect = `SELECT id,production_job_id,coalesce(printer_id::text,''),status,attempt_number,quantity,version,material_cost_cents,energy_cost_cents,other_cost_cents FROM production_runs WHERE id=$1`
 
 func (r *ProductionRepository) StartPreparation(ctx context.Context, jobID, printerID, actor string, jobVersion int64) (app.JobView, error) {
@@ -131,6 +149,15 @@ func (r *ProductionRepository) StartPreparation(ctx context.Context, jobID, prin
 		return app.JobView{}, err
 	}
 	defer tx.Rollback(ctx)
+	var lockedJobID, jobStatus string
+	var currentJobVersion int64
+	err = tx.QueryRow(ctx, `SELECT id,status,version FROM production_jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&lockedJobID, &jobStatus, &currentJobVersion)
+	if err != nil {
+		return app.JobView{}, productionError(err)
+	}
+	if currentJobVersion != jobVersion {
+		return app.JobView{}, app.ErrConflict
+	}
 	var runID string
 	var runVersion int64
 	err = tx.QueryRow(ctx, `SELECT id,version FROM production_runs WHERE production_job_id=$1 ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE`, jobID).Scan(&runID, &runVersion)
@@ -162,7 +189,7 @@ func (r *ProductionRepository) TransitionRun(ctx context.Context, id string, to 
 	defer tx.Rollback(ctx)
 	var jobID, jobStatus string
 	var jobVersion int64
-	err = tx.QueryRow(ctx, `SELECT pj.id,pj.status,pj.version FROM production_runs pr JOIN production_jobs pj ON pj.id=pr.production_job_id WHERE pr.id=$1 FOR UPDATE OF pr,pj`, id).Scan(&jobID, &jobStatus, &jobVersion)
+	jobID, jobStatus, jobVersion, _, err = lockJobThenRunTx(ctx, tx, id)
 	if err == nil && to == domain.RunFailed {
 		_, err = tx.Exec(ctx, `UPDATE production_runs SET failure_reason=$2 WHERE id=$1`, id, description)
 	}
@@ -205,7 +232,13 @@ func (r *ProductionRepository) CreateReprint(ctx context.Context, sourceID, prin
 	var attempt, quantity int
 	var jobStatus string
 	var jobVersion int64
-	err = tx.QueryRow(ctx, `SELECT pr.production_job_id,pr.attempt_number,pr.quantity,pj.status,pj.version FROM production_runs pr JOIN production_jobs pj ON pj.id=pr.production_job_id WHERE pr.id=$1 FOR UPDATE OF pr,pj`, sourceID).Scan(&jobID, &attempt, &quantity, &jobStatus, &jobVersion)
+	err = tx.QueryRow(ctx, `SELECT production_job_id FROM production_runs WHERE id=$1`, sourceID).Scan(&jobID)
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT status,version FROM production_jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&jobStatus, &jobVersion)
+	}
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT attempt_number,quantity FROM production_runs WHERE id=$1 AND production_job_id=$2 FOR UPDATE`, sourceID, jobID).Scan(&attempt, &quantity)
+	}
 	var id string
 	if err == nil {
 		err = tx.QueryRow(ctx, `INSERT INTO production_runs(production_job_id,reprint_of_run_id,printer_id,attempt_number,quantity,created_by_admin_user_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, jobID, sourceID, printerID, attempt+1, quantity, actor).Scan(&id)
@@ -348,8 +381,30 @@ func (r *ProductionRepository) AdjustSpool(ctx context.Context, id string, delta
 	return r.GetSpool(ctx, id)
 }
 func (r *ProductionRepository) ConsumeMaterial(ctx context.Context, run, spool string, consumed, wasted int, actor string) error {
-	_, err := r.pool.Exec(ctx, `INSERT INTO production_run_materials(production_run_id,material_spool_id,consumed_grams,wasted_grams,cost_per_kg_snapshot_cents,total_cost_cents,recorded_by_admin_user_id) VALUES($1,$2,$3,$4,0,0,$5)`, run, spool, consumed, wasted, actor)
-	return productionError(err)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var jobID string
+	if err = tx.QueryRow(ctx, `SELECT production_job_id FROM production_runs WHERE id=$1`, run).Scan(&jobID); err != nil {
+		return productionError(err)
+	}
+	var ignored string
+	if err = tx.QueryRow(ctx, `SELECT id FROM production_jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&ignored); err != nil {
+		return productionError(err)
+	}
+	if err = tx.QueryRow(ctx, `SELECT id FROM production_runs WHERE id=$1 AND production_job_id=$2 FOR UPDATE`, run, jobID).Scan(&ignored); err != nil {
+		return productionError(err)
+	}
+	if err = tx.QueryRow(ctx, `SELECT id FROM material_spools WHERE id=$1 FOR UPDATE`, spool).Scan(&ignored); err != nil {
+		return productionError(err)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO production_run_materials(production_run_id,material_spool_id,consumed_grams,wasted_grams,cost_per_kg_snapshot_cents,total_cost_cents,recorded_by_admin_user_id) VALUES($1,$2,$3,$4,0,0,$5)`, run, spool, consumed, wasted, actor)
+	if err != nil {
+		return productionError(err)
+	}
+	return tx.Commit(ctx)
 }
 func (r *ProductionRepository) QuarantineSpool(ctx context.Context, id, reason string, version int64) (app.SpoolView, error) {
 	if strings.TrimSpace(reason) == "" {
@@ -367,8 +422,19 @@ func (r *ProductionRepository) Inspect(ctx context.Context, run, actor string, i
 	if err := q.Validate(); err != nil {
 		return "", app.ErrInvalid
 	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, _, _, _, err = lockJobThenRunTx(ctx, tx, run); err != nil {
+		return "", err
+	}
 	var id string
-	err := r.pool.QueryRow(ctx, `INSERT INTO quality_inspections(production_run_id,result,dimensional_accuracy_ok,visual_quality_ok,functional_test_ok,notes,inspected_by_admin_user_id) VALUES($1,$2,$3,$4,$5,nullif($6,''),$7) RETURNING id`, run, string(in.Result), in.DimensionalAccuracyOK, in.VisualQualityOK, in.FunctionalTestOK, in.Notes, actor).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO quality_inspections(production_run_id,result,dimensional_accuracy_ok,visual_quality_ok,functional_test_ok,notes,inspected_by_admin_user_id) VALUES($1,$2,$3,$4,$5,nullif($6,''),$7) RETURNING id`, run, string(in.Result), in.DimensionalAccuracyOK, in.VisualQualityOK, in.FunctionalTestOK, in.Notes, actor).Scan(&id)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	return id, productionError(err)
 }
 func (r *ProductionRepository) ApproveRun(ctx context.Context, run, actor, description string, in app.InspectionInput, version int64) (app.RunView, error) {
@@ -377,6 +443,9 @@ func (r *ProductionRepository) ApproveRun(ctx context.Context, run, actor, descr
 		return app.RunView{}, err
 	}
 	defer tx.Rollback(ctx)
+	if _, _, _, _, err = lockJobThenRunTx(ctx, tx, run); err != nil {
+		return app.RunView{}, err
+	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO quality_inspections(production_run_id,result,dimensional_accuracy_ok,visual_quality_ok,functional_test_ok,notes,inspected_by_admin_user_id) VALUES($1,'approved',$2,$3,$4,nullif($5,''),$6) RETURNING id`, run, in.DimensionalAccuracyOK, in.VisualQualityOK, in.FunctionalTestOK, in.Notes, actor).Scan(&id)
 	if err == nil {

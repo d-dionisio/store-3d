@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,17 +21,49 @@ import (
 type Client struct {
 	baseURL, token, webhookSecret string
 	http                          *http.Client
+	webhookTolerance              time.Duration
+	now                           func() time.Time
 }
 
-func New(baseURL, token, secret string, h *http.Client) (*Client, error) {
+func New(baseURL, token, secret string, h *http.Client, webhookTolerance time.Duration) (*Client, error) {
 	u, e := url.Parse(strings.TrimRight(baseURL, "/"))
-	if e != nil || u.Scheme != "https" || u.Host == "" || token == "" || secret == "" || h == nil {
+	if e != nil || u.Scheme != "https" || u.Host == "" || token == "" || secret == "" || h == nil || webhookTolerance <= 0 {
 		return nil, errors.New("invalid Mercado Pago configuration")
 	}
-	return &Client{strings.TrimRight(baseURL, "/"), token, secret, h}, nil
+	return &Client{
+		baseURL:          strings.TrimRight(baseURL, "/"),
+		token:            token,
+		webhookSecret:    secret,
+		http:             h,
+		webhookTolerance: webhookTolerance,
+		now:              time.Now,
+	}, nil
+}
+
+// ParseWebhookTolerance parses the required, operator-configured signature
+// freshness window. There is intentionally no implicit default.
+func ParseWebhookTolerance(value string) (time.Duration, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, errors.New("Mercado Pago webhook signature tolerance is required")
+	}
+	tolerance, err := time.ParseDuration(value)
+	if err != nil || tolerance <= 0 {
+		return 0, errors.New("Mercado Pago webhook signature tolerance must be a positive duration")
+	}
+	return tolerance, nil
 }
 
 type Unavailable struct{}
+
+// ProviderStatusError exposes only the HTTP status category, never the
+// provider response body or request credentials. It lets inbox processing
+// distinguish retryable transport/server responses from permanent 4xx errors.
+type ProviderStatusError struct{ StatusCode int }
+
+func (e ProviderStatusError) Error() string { return "Mercado Pago returned an HTTP error" }
+func (e ProviderStatusError) Retryable() bool {
+	return e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+}
 
 func (Unavailable) CreatePIX(context.Context, domain.CreateRequest) (domain.ProviderPayment, error) {
 	return domain.ProviderPayment{}, errors.New("Mercado Pago unavailable")
@@ -44,6 +75,9 @@ func (Unavailable) GetPayment(context.Context, string) (domain.ProviderPayment, 
 	return domain.ProviderPayment{}, errors.New("Mercado Pago unavailable")
 }
 func (Unavailable) ValidateWebhook(string, string, string) bool { return false }
+func (Unavailable) WebhookSignatureTimestamp(string) (time.Time, bool) {
+	return time.Time{}, false
+}
 
 type createBody struct {
 	Type              string `json:"type"`
@@ -220,7 +254,7 @@ func (c *Client) do(ctx context.Context, method, path, key string, body []byte) 
 				return mapOrder(declined.Data)
 			}
 		}
-		return domain.ProviderPayment{}, fmt.Errorf("provider status %d", res.StatusCode)
+		return domain.ProviderPayment{}, ProviderStatusError{StatusCode: res.StatusCode}
 	}
 	var order orderResponse
 	if json.Unmarshal(raw, &order) != nil {
@@ -385,20 +419,83 @@ func parseTime(value string) *time.Time {
 }
 
 func (c *Client) ValidateWebhook(signature, requestID, dataID string) bool {
-	parts := map[string]string{}
-	for _, value := range strings.Split(signature, ",") {
-		pair := strings.SplitN(strings.TrimSpace(value), "=", 2)
-		if len(pair) == 2 {
-			parts[pair[0]] = pair[1]
-		}
+	ts, hash, ok := parseWebhookSignature(signature)
+	if !ok || requestID == "" || dataID == "" || c.now == nil || c.webhookTolerance <= 0 {
+		return false
 	}
-	ts, hash := parts["ts"], parts["v1"]
-	if ts == "" || hash == "" || requestID == "" || dataID == "" {
+	// Orders notifications use a decimal Unix-millisecond timestamp. Requiring
+	// exactly 13 digits avoids guessing seconds versus milliseconds.
+	timestampMillis, validTimestamp := parseWebhookTimestampMillis(ts)
+	if !validTimestamp {
 		return false
 	}
 	manifest := "id:" + strings.ToLower(dataID) + ";request-id:" + requestID + ";ts:" + ts + ";"
 	mac := hmac.New(sha256.New, []byte(c.webhookSecret))
 	_, _ = mac.Write([]byte(manifest))
 	expected := hex.EncodeToString(mac.Sum(nil))
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(hash))) == 1
+	if !hmac.Equal([]byte(expected), []byte(strings.ToLower(hash))) {
+		return false
+	}
+	issuedAt := time.UnixMilli(timestampMillis)
+	now := c.now()
+	return !issuedAt.Before(now.Add(-c.webhookTolerance)) && !issuedAt.After(now.Add(c.webhookTolerance))
+}
+
+// WebhookSignatureTimestamp returns only the strictly parsed timestamp from a
+// signature. Callers must first successfully call ValidateWebhook; this method
+// does not authenticate the signature by itself.
+func (c *Client) WebhookSignatureTimestamp(signature string) (time.Time, bool) {
+	ts, _, ok := parseWebhookSignature(signature)
+	if !ok {
+		return time.Time{}, false
+	}
+	millis, ok := parseWebhookTimestampMillis(ts)
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(millis).UTC(), true
+}
+
+func parseWebhookTimestampMillis(value string) (int64, bool) {
+	if len(value) != 13 {
+		return 0, false
+	}
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return 0, false
+		}
+	}
+	millis, err := strconv.ParseInt(value, 10, 64)
+	return millis, err == nil
+}
+
+func parseWebhookSignature(signature string) (timestamp, hash string, ok bool) {
+	seenTimestamp, seenHash := false, false
+	for _, value := range strings.Split(signature, ",") {
+		pair := strings.SplitN(strings.TrimSpace(value), "=", 2)
+		if len(pair) != 2 || pair[0] == "" || pair[1] == "" {
+			return "", "", false
+		}
+		switch pair[0] {
+		case "ts":
+			if seenTimestamp {
+				return "", "", false
+			}
+			seenTimestamp = true
+			timestamp = pair[1]
+		case "v1":
+			if seenHash {
+				return "", "", false
+			}
+			seenHash = true
+			hash = pair[1]
+		}
+	}
+	if !seenTimestamp || !seenHash || len(hash) != sha256.Size*2 {
+		return "", "", false
+	}
+	if _, err := hex.DecodeString(hash); err != nil {
+		return "", "", false
+	}
+	return timestamp, hash, true
 }

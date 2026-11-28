@@ -160,3 +160,62 @@ func TestValidateHomologationDatabaseURL(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigFromLookupUsesOnlyNamedDSN(t *testing.T) {
+	values := map[string]string{"DATABASE_URL": "postgres://formo3d_test:must-not-fallback@localhost:5432/loja_3d"}
+	if _, err := LoadConfigFromLookup("PAYMENT_WORKER_DATABASE_URL", func(key string) string { return values[key] }); err == nil || !strings.Contains(err.Error(), "PAYMENT_WORKER_DATABASE_URL") {
+		t.Fatal("named DSN loader used another environment variable as fallback")
+	}
+	values["PAYMENT_WORKER_DATABASE_URL"] = "postgres://formo3d_payment_worker:secret@localhost:5433/loja_3d_test"
+	config, err := LoadConfigFromLookup("PAYMENT_WORKER_DATABASE_URL", func(key string) string { return values[key] })
+	if err != nil || !strings.Contains(config.DatabaseURL, "formo3d_payment_worker") {
+		t.Fatal("named DSN was not loaded")
+	}
+}
+
+func TestValidateRuntimePoolConfigRequiresProcessIdentityAndExpectedEnvironment(t *testing.T) {
+	cases := []struct {
+		name, env, dsn, role string
+		valid                bool
+	}{
+		{"homologation API", "homologation", "postgres://formo3d_api:x@127.0.0.1:5433/loja_3d_test", "formo3d_api", true},
+		{"homologation disposable privilege database", "homologation", "postgres://formo3d_api:x@127.0.0.1:5434/formo3d_privilege_test", "formo3d_api", true},
+		{"payment worker disposable privilege database", "homologation", "postgres://formo3d_payment_worker:x@127.0.0.1:5434/formo3d_privilege_test", "formo3d_payment_worker", true},
+		{"homologation rejects superuser", "homologation", "postgres://formo3d_test:x@127.0.0.1:5433/loja_3d_test", "formo3d_api", false},
+		{"homologation rejects privilege bootstrap admin", "homologation", "postgres://formo3d_privilege_admin:x@127.0.0.1:5434/formo3d_privilege_test", "formo3d_privilege_admin", false},
+		{"homologation rejects wrong process", "homologation", "postgres://formo3d_payment_api:x@127.0.0.1:5433/loja_3d_test", "formo3d_api", false},
+		{"homologation rejects commercial DB", "homologation", "postgres://formo3d_api:x@127.0.0.1:5433/loja_3d", "formo3d_api", false},
+		{"homologation rejects unrelated database on allowed port", "homologation", "postgres://formo3d_api:x@127.0.0.1:5434/other_test", "formo3d_api", false},
+		{"homologation rejects disposable DB on wrong port", "homologation", "postgres://formo3d_api:x@127.0.0.1:5433/formo3d_privilege_test", "formo3d_api", false},
+		{"homologation rejects approved database on wrong port", "homologation", "postgres://formo3d_api:x@127.0.0.1:5434/loja_3d_test", "formo3d_api", false},
+		{"homologation rejects localhost alias", "homologation", "postgres://formo3d_api:x@localhost:5433/loja_3d_test", "formo3d_api", false},
+		{"homologation rejects external host", "homologation", "postgres://formo3d_api:x@db.example.invalid:5434/formo3d_privilege_test", "formo3d_api", false},
+		{"production rejects test DB", "production", "postgres://formo3d_api:x@127.0.0.1:5433/loja_3d_test", "formo3d_api", false},
+		{"production rejects privilege-test DB", "production", "postgres://formo3d_api:x@127.0.0.1:5434/formo3d_privilege_test", "formo3d_api", false},
+		{"production runtime identity", "production", "postgres://formo3d_api:x@db.internal:5432/store", "formo3d_api", true},
+		{"development requires named identity", "development", "postgres://formo3d_api:x@localhost:5432/store", "formo3d_api", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := pgxpool.ParseConfig(tc.dsn)
+			if err == nil {
+				err = ValidateRuntimePoolConfig(config, tc.env, tc.role)
+			}
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v error=%v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestRuntimeRoleAllowlistExcludesAdministrativeAndFallbackIdentities(t *testing.T) {
+	for _, role := range []string{"formo3d_test", "formo3d_privilege_admin", "formo3d_migrator", "formo3d_restore", "formo3d_integration_test", "postgres"} {
+		config, err := pgxpool.ParseConfig("postgres://" + role + ":x@127.0.0.1:5434/formo3d_privilege_test")
+		if err != nil {
+			t.Fatal("fixture DSN failed to parse")
+		}
+		if err := ValidateRuntimePoolConfig(config, "homologation", role); err == nil {
+			t.Errorf("non-runtime role %q was accepted", role)
+		}
+	}
+}

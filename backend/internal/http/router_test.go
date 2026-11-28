@@ -57,6 +57,39 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 }
 
+func TestNewRootHandlerUsesApplicationRouterAndDedicatedResendRoute(t *testing.T) {
+	var resendCalls int
+	resend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resendCalls++
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/webhooks/resend" {
+			t.Errorf("unexpected Resend request %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	handler := apihttp.NewRootHandler("http://localhost:3000", readinessStub{}, nil, nil, nil, nil, nil, nil, nil, resend)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("application router status=%d", response.Code)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/resend", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted || resendCalls != 1 {
+		t.Fatalf("Resend route status=%d calls=%d", response.Code, resendCalls)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/webhooks/resend", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound || resendCalls != 1 {
+		t.Fatalf("non-POST Resend route status=%d calls=%d", response.Code, resendCalls)
+	}
+}
+
 func TestManufacturingCostRoutesAreRegisteredAndProtected(t *testing.T) {
 	admin := adminapp.New(auditOnlyAdminRepository{})
 	handler := apihttp.NewHandlerCompleteWithProduction("http://localhost:3000", readinessStub{}, nil, nil, nil, nil, nil, nil, handlers.NewProductionHandler(nil, admin))

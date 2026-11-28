@@ -11,11 +11,12 @@ import (
 
 type loginRepositoryStub struct {
 	Repository
-	identity    Identity
-	factor      Factor
-	factorErr   error
-	upsertCalls int
-	purpose     string
+	identity     Identity
+	factor       Factor
+	factorErr    error
+	upsertCalls  int
+	purpose      string
+	passwordHash string
 }
 
 func (r *loginRepositoryStub) FindIdentity(_ context.Context, _, _ string) (Identity, error) {
@@ -31,8 +32,9 @@ func (r *loginRepositoryStub) UpsertPendingFactor(context.Context, string, strin
 	r.upsertCalls++
 	return r.factor, nil
 }
-func (r *loginRepositoryStub) CreateChallenge(_ context.Context, _, _, purpose, _, _, _ string, _ time.Time) error {
+func (r *loginRepositoryStub) CreateChallenge(_ context.Context, _, _, purpose, _, passwordHash, _, _ string, _ time.Time) error {
 	r.purpose = purpose
+	r.passwordHash = passwordHash
 	return nil
 }
 
@@ -78,5 +80,8 @@ func TestAdminPasswordLoginRequiresTOTPAndDoesNotUseEmail(t *testing.T) {
 	}
 	if repository.purpose != "admin_mfa_login" {
 		t.Fatalf("challenge purpose = %q, want admin_mfa_login", repository.purpose)
+	}
+	if repository.passwordHash != passwordHash {
+		t.Fatal("MFA challenge was not bound to the credential version verified by the password phase")
 	}
 }

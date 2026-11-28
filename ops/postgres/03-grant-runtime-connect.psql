@@ -1,0 +1,18 @@
+-- Database-scoped CONNECT grant. Invoke with psql -v expected_database=... .
+-- The explicit operator-supplied identity prevents a mistaken psql target.
+\set ON_ERROR_STOP on
+\if :{?expected_database}
+\else
+  \echo 'expected_database is required; no changes were made'
+  \quit 3
+\endif
+SELECT current_database() = :'expected_database' AS target_ok \gset
+\if :target_ok
+  SELECT pg_catalog.format(
+    'GRANT CONNECT ON DATABASE %I TO formo3d_migrator, formo3d_api, formo3d_payment_api, formo3d_webhook_ingress, formo3d_payment_worker, formo3d_email_worker',
+    current_database()
+  ) \gexec
+\else
+  \echo 'connected database does not match expected_database; no changes were made'
+  \quit 3
+\endif

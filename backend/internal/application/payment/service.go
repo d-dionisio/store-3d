@@ -8,14 +8,16 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("payment not found")
-	ErrForbidden      = errors.New("forbidden")
-	ErrNotReady       = errors.New("order not ready")
-	ErrConflict       = errors.New("payment conflict")
-	ErrUnavailable    = errors.New("payment provider unavailable")
-	ErrInvalidWebhook = errors.New("invalid webhook")
-	ErrValueMismatch  = errors.New("payment value mismatch")
-	ErrInvalidInput   = errors.New("invalid payment input")
+	ErrNotFound                  = errors.New("payment not found")
+	ErrForbidden                 = errors.New("forbidden")
+	ErrNotReady                  = errors.New("order not ready")
+	ErrConflict                  = errors.New("payment conflict")
+	ErrUnavailable               = errors.New("payment provider unavailable")
+	ErrInvalidWebhook            = errors.New("invalid webhook")
+	ErrValueMismatch             = errors.New("payment value mismatch")
+	ErrInvalidInput              = errors.New("invalid payment input")
+	ErrProviderSnapshotConflict  = errors.New("provider snapshot conflicts at the same timestamp")
+	ErrProviderSnapshotUnordered = errors.New("provider snapshot has no timestamp for an ordered record")
 )
 
 type Provider interface {
@@ -24,13 +26,27 @@ type Provider interface {
 	GetPayment(context.Context, string) (domain.ProviderPayment, error)
 	ValidateWebhook(string, string, string) bool
 }
-type Repository interface {
+type CommandsRepository interface {
 	ReservePIX(context.Context, string, string, time.Time) (domain.CreateRequest, *domain.PIX, error)
 	CompletePIX(context.Context, domain.CreateRequest, domain.ProviderPayment) (domain.PIX, error)
 	ReserveCard(context.Context, string, string, domain.CardInput) (domain.CreateCardRequest, *domain.Card, error)
 	CompleteCard(context.Context, domain.CreateCardRequest, domain.ProviderPayment) (domain.Card, error)
 	FailAttempt(context.Context, string, string) error
+}
+
+type StatusReader interface {
 	Status(context.Context, string, string) (domain.Status, error)
+}
+
+// Repository combines the payment command and read ports consumed by Service.
+type Repository interface {
+	CommandsRepository
+	StatusReader
+}
+
+// LegacyWebhookRepository is isolated from payment command/status access. The
+// HTTP API's durable Inbox receiver does not use this synchronous path.
+type LegacyWebhookRepository interface {
 	RecordWebhook(context.Context, domain.Webhook) (bool, error)
 	Reconcile(context.Context, domain.Webhook, domain.ProviderPayment) error
 	MarkWebhookFailed(context.Context, string, string) error
@@ -64,6 +80,7 @@ func (s *Service) CreateCard(ctx context.Context, userID, reference string, inpu
 
 type Service struct {
 	repo     Repository
+	legacy   LegacyWebhookRepository
 	provider Provider
 	now      func() time.Time
 	ttl      time.Duration
@@ -71,6 +88,14 @@ type Service struct {
 
 func New(repo Repository, provider Provider, ttl time.Duration) *Service {
 	return &Service{repo: repo, provider: provider, now: time.Now, ttl: ttl}
+}
+
+// NewWithLegacyWebhook is retained for the legacy synchronous webhook flow and
+// tests. New API composition uses New plus the separately pooled durable Inbox.
+func NewWithLegacyWebhook(repo Repository, legacy LegacyWebhookRepository, provider Provider, ttl time.Duration) *Service {
+	s := New(repo, provider, ttl)
+	s.legacy = legacy
+	return s
 }
 func (s *Service) CreatePIX(ctx context.Context, userID, reference string) (domain.PIX, error) {
 	req, existing, e := s.repo.ReservePIX(ctx, userID, reference, s.now().Add(s.ttl))
@@ -94,10 +119,13 @@ func (s *Service) Status(ctx context.Context, userID, reference string) (domain.
 	return s.repo.Status(ctx, userID, reference)
 }
 func (s *Service) Webhook(ctx context.Context, w domain.Webhook) error {
+	if s.legacy == nil {
+		return ErrUnavailable
+	}
 	if !s.provider.ValidateWebhook(w.Signature, w.RequestID, w.ExternalPaymentID) {
 		return ErrInvalidWebhook
 	}
-	fresh, e := s.repo.RecordWebhook(ctx, w)
+	fresh, e := s.legacy.RecordWebhook(ctx, w)
 	if e != nil {
 		return e
 	}
@@ -106,11 +134,11 @@ func (s *Service) Webhook(ctx context.Context, w domain.Webhook) error {
 	}
 	p, e := s.provider.GetPayment(ctx, w.ExternalPaymentID)
 	if e != nil {
-		_ = s.repo.MarkWebhookFailed(ctx, w.EventID, "provider lookup failed")
+		_ = s.legacy.MarkWebhookFailed(ctx, w.EventID, "provider lookup failed")
 		return ErrUnavailable
 	}
-	if e = s.repo.Reconcile(ctx, w, p); e != nil {
-		_ = s.repo.MarkWebhookFailed(ctx, w.EventID, "reconciliation failed")
+	if e = s.legacy.Reconcile(ctx, w, p); e != nil {
+		_ = s.legacy.MarkWebhookFailed(ctx, w.EventID, "reconciliation failed")
 		return e
 	}
 	return nil

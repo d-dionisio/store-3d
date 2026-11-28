@@ -44,7 +44,9 @@ func TestEditorialHandlerAuthenticationCSRFAndAuditIntegration(t *testing.T) {
 	handler := NewEditorialHandler(service, adminService)
 	rawToken, rawCSRF := fmt.Sprintf("editorial-session-%d", suffix), fmt.Sprintf("editorial-csrf-%d", suffix)
 	catalogSlug := fmt.Sprintf("handler-integration-%d", suffix)
-	session, err := adminRepository.CreateSession(ctx, userID, adminapp.Hash(rawToken), adminapp.Hash(rawCSRF), "127.0.0.1", "integration test", time.Now().Add(time.Hour))
+	var session struct{ ID string }
+	err = pool.QueryRow(ctx, `INSERT INTO admin_sessions(admin_user_id,token_hash,csrf_token_hash,ip_address,user_agent,expires_at,authentication_level)
+		VALUES($1,$2,$3,'127.0.0.1','integration test',$4,'mfa') RETURNING id::text`, userID, adminapp.Hash(rawToken), adminapp.Hash(rawCSRF), time.Now().Add(time.Hour)).Scan(&session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

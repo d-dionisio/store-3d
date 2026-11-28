@@ -101,7 +101,7 @@ func TestOfficialMigrationsAreComplete(t *testing.T) {
 		t.Fatalf("locate official migration set: %v", err)
 	}
 	latest, err := latestOfficialMigration(directory)
-	if err != nil || latest != 28 {
+	if err != nil || latest != 29 {
 		t.Fatalf("official migration set is incomplete or unexpected")
 	}
 	driver, err := source.Open(fileSourceURL(directory))

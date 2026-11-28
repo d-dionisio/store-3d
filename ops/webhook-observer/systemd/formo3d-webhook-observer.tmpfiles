@@ -1,0 +1,4 @@
+# Install as /etc/tmpfiles.d/formo3d-webhook-observer.conf.
+# Request-body temporary files (if Nginx needs them) remain on volatile /run.
+d /run/nginx-observer 0755 root root -
+d /run/nginx-observer/body 0700 www-data www-data -

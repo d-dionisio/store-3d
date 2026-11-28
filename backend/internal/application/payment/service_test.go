@@ -85,7 +85,7 @@ func TestCreateCardRejectsInvalidTokenBeforeRepository(t *testing.T) {
 func TestWebhookValidationAndDeduplication(t *testing.T) {
 	r := &fakeRepo{fresh: true}
 	p := &fakeProvider{valid: false}
-	s := New(r, p, time.Hour)
+	s := NewWithLegacyWebhook(r, r, p, time.Hour)
 	w := domain.Webhook{EventID: "e", ExternalPaymentID: "1"}
 	if e := s.Webhook(context.Background(), w); !errors.Is(e, ErrInvalidWebhook) {
 		t.Fatalf("err=%v", e)

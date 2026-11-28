@@ -362,6 +362,8 @@ As três operações exigem sessão e CSRF; as duas primeiras exigem propriedade
 
 Configure `MERCADO_PAGO_ENVIRONMENT=sandbox`, o access token e a assinatura secreta do webhook de teste. Credenciais de produção possuem variáveis separadas e não devem ser copiadas para arquivos versionados.
 
+Quando as credenciais do provedor estiverem configuradas, `MERCADO_PAGO_WEBHOOK_SIGNATURE_TOLERANCE` também é obrigatória e deve conter uma duração Go positiva (por exemplo, formato `30s` ou `2m`). Não há valor padrão: escolha a janela somente após validar a política operacional de retries e sincronização de relógio do webhook Orders.
+
 - `POST /api/v1/customer/orders/{reference}/payments/pix`: cria ou recupera a tentativa PIX idempotente.
 - `GET /api/v1/customer/orders/{reference}/payment`: consulta o estado financeiro persistido.
 - `POST /api/v1/webhooks/mercado-pago?data.id={order_id}`: recebe notificações assinadas do tópico `order`.

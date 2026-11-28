@@ -1,0 +1,8 @@
+[Unit]
+Description=Close temporary Sandbox webhook observer exposure
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl stop nginx.service formo3d-webhook-observer.service
+StandardOutput=null
+StandardError=null

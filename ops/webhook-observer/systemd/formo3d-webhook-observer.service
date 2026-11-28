@@ -1,0 +1,43 @@
+[Unit]
+Description=Formo3D isolated Mercado Pago Sandbox webhook observer
+After=network.target
+
+[Service]
+Type=simple
+User=webhook-observer
+Group=webhook-observer
+WorkingDirectory=/opt/formo3d
+EnvironmentFile=/etc/formo3d/webhook-observer.env
+ExecStart=/opt/formo3d/bin/webhook-observer
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=8s
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=128M
+TasksMax=32
+LimitNOFILE=128
+
+# Observer application logs are intentionally discarded. systemd still tracks
+# unit lifecycle and exit status; the app never logs request data.
+StandardOutput=null
+StandardError=null
+SyslogIdentifier=formo3d-webhook-observer
+
+[Install]
+WantedBy=multi-user.target

@@ -4,9 +4,17 @@ import "errors"
 
 const (
 	DisposableImage       = "postgres:17.6"
-	DisposableHostPort    = uint16(5434)
+	DisposableHostPort    = uint16(5435)
 	RunIDLabel            = "com.formo3d.privilege-test.run-id"
 	ResourceKindLabel     = "com.formo3d.privilege-test.resource-kind"
+	ProjectLabel          = "com.formo3d.project"
+	PurposeLabel          = "com.formo3d.purpose"
+	OwnerLabel            = "com.formo3d.owner"
+	DatabaseLabel         = "com.formo3d.database"
+	HostPortLabel         = "com.formo3d.host-port"
+	ProjectLabelValue     = "site-store-3d"
+	PurposeLabelValue     = "postgres-privilege-homologation"
+	OwnerLabelValue       = "privilege-test-harness"
 	ResourceKindContainer = "postgres-container"
 	ResourceKindVolume    = "postgres-volume"
 	ResourceKindNetwork   = "postgres-network"
@@ -50,8 +58,14 @@ func validateEnvironmentPlan(plan EnvironmentPlan) error {
 }
 
 type ResourceObservation struct {
-	Name   string
-	Labels map[string]string
+	Name          string
+	Labels        map[string]string
+	Image         string
+	PublishedHost string
+	PublishedPort uint16
+	Database      string
+	VolumeName    string
+	NetworkName   string
 }
 
 // ValidateOwnedResource is required before cleanup. A matching name alone is
@@ -71,8 +85,16 @@ func ValidateOwnedResource(plan EnvironmentPlan, resource ResourceObservation, k
 	default:
 		return errors.New("unknown disposable resource kind")
 	}
-	if resource.Name != expectedName || resource.Labels[RunIDLabel] != plan.RunID || resource.Labels[ResourceKindLabel] != kind {
+	if resource.Name != expectedName || resource.Labels[RunIDLabel] != plan.RunID ||
+		resource.Labels[ResourceKindLabel] != kind || resource.Labels[ProjectLabel] != ProjectLabelValue ||
+		resource.Labels[PurposeLabel] != PurposeLabelValue || resource.Labels[OwnerLabel] != OwnerLabelValue {
 		return errors.New("refusing to use or remove a resource not owned by this run")
+	}
+	if kind == ResourceKindContainer && (resource.Image != plan.Image || resource.PublishedHost != plan.Host ||
+		resource.PublishedPort != plan.Port || resource.Database != plan.Database || resource.VolumeName != plan.Volume ||
+		resource.NetworkName != plan.Network || resource.Labels[DatabaseLabel] != plan.Database ||
+		resource.Labels[HostPortLabel] != "5435") {
+		return errors.New("container image, port, database, volume, or network differs from the approved run")
 	}
 	return nil
 }

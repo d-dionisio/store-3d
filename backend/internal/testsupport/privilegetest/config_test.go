@@ -7,7 +7,7 @@ import (
 )
 
 func testDSN(user string) string {
-	return "postgres://" + user + ":not-a-real-secret@127.0.0.1:5434/formo3d_privilege_test?sslmode=disable"
+	return "postgres://" + user + ":not-a-real-secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
 }
 
 func TestParseAllPrivilegeTestDSNsAndRoleMapping(t *testing.T) {
@@ -52,7 +52,7 @@ func TestDSNAllowlistRejectsUnexpectedTargetAndIdentity(t *testing.T) {
 		id        Identity
 	}{
 		{"wrong host", strings.Replace(testDSN(identityUser[API]), "127.0.0.1", "localhost", 1), API},
-		{"wrong port", strings.Replace(testDSN(identityUser[API]), ":5434/", ":5433/", 1), API},
+		{"legacy shared target is not run-scoped", strings.Replace(testDSN(identityUser[API]), ":5435/", ":5434/", 1), API},
 		{"wrong database", strings.Replace(testDSN(identityUser[API]), ExpectedDatabase, "loja_3d_test", 1), API},
 		{"wrong role", testDSN("formo3d_privilege_admin"), API},
 		{"admin is setup only", testDSN(identityUser[Setup]), EmailWorker},

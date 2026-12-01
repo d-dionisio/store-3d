@@ -148,7 +148,8 @@ func (identityPool) Close()                                             {}
 
 func TestVerifyDatabaseIdentityAllowsOnlyMigrations29And31OnApprovedTargets(t *testing.T) {
 	commercial := postgres.DatabaseTarget{Host: "127.0.0.1", Port: 5433, Database: "loja_3d_test", User: "formo3d_payment_worker"}
-	disposable := postgres.DatabaseTarget{Host: "127.0.0.1", Port: 5434, Database: "formo3d_privilege_test", User: "formo3d_payment_worker"}
+	disposable := postgres.DatabaseTarget{Host: "127.0.0.1", Port: 5435, Database: "formo3d_privilege_test", User: "formo3d_payment_worker"}
+	legacyDisposable := postgres.DatabaseTarget{Host: "127.0.0.1", Port: 5434, Database: "formo3d_privilege_test", User: "formo3d_payment_worker"}
 	for _, tc := range []struct {
 		name   string
 		target postgres.DatabaseTarget
@@ -157,6 +158,7 @@ func TestVerifyDatabaseIdentityAllowsOnlyMigrations29And31OnApprovedTargets(t *t
 	}{
 		{"legacy homologation schema 29", commercial, identityRow{database: commercial.Database, user: commercial.User, version: 170006, migration: sql.NullInt64{Int64: 29, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, true},
 		{"disposable schema 31", disposable, identityRow{database: disposable.Database, user: disposable.User, version: 170006, migration: sql.NullInt64{Int64: 31, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, true},
+		{"legacy disposable endpoint remains explicit", legacyDisposable, identityRow{database: legacyDisposable.Database, user: legacyDisposable.User, version: 170006, migration: sql.NullInt64{Int64: 31, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, true},
 		{"unexpected schema 30", disposable, identityRow{database: disposable.Database, user: disposable.User, version: 170006, migration: sql.NullInt64{Int64: 30, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, false},
 		{"unexpected future schema", disposable, identityRow{database: disposable.Database, user: disposable.User, version: 170006, migration: sql.NullInt64{Int64: 32, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, false},
 		{"wrong database", disposable, identityRow{database: "other_test", user: disposable.User, version: 170006, migration: sql.NullInt64{Int64: 31, Valid: true}, dirty: sql.NullBool{Bool: false, Valid: true}}, false},

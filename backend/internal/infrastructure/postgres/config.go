@@ -163,6 +163,8 @@ func isAllowedHomologationTarget(database, host string, port uint16) bool {
 		return true
 	case database == "formo3d_privilege_test" && port == 5434:
 		return true
+	case database == "formo3d_privilege_test" && port == 5435:
+		return true
 	default:
 		return false
 	}

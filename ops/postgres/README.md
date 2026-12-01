@@ -33,6 +33,142 @@ repository, a command argument, terminal transcript, or DSN printed to logs.
 Configure the process DSNs from the secret manager after the relevant database
 CONNECT ACL is separately provisioned.
 
+### UUID-run disposable role provisioning
+
+`ProvisionRoles` is separate from `CreateEnvironment`. The legacy combined
+`Prepare` action and its implementation have been removed. `Plan` creates a
+protected, non-secret UUID v4 plan manifest containing the dynamically
+allocated loopback endpoint. Its SHA-256 digest and UUID are bound to
+Process-scoped authorization markers so a later bootstrap cannot use a
+modified manifest. Run bootstrap and create in the same PowerShell session.
+Bootstrap credential generation reads that plan manifest and does not accept
+free-form endpoint arguments. `CreateEnvironment` consumes the same validated
+plan and writes the final ownership manifest. The environment is scoped by
+that UUID and Docker ownership labels and accepts only a
+`postgres:17.6` container created by `CreateEnvironment`, bound exclusively to
+`127.0.0.1` on a per-run available high port for `formo3d_privilege_test`.
+Container, volume, and network names are derived deterministically from the
+UUID. Later actions require the exact plan or final manifest appropriate to
+the phase, verify its provenance and all three resource label sets, and compare the real
+image, published host/port, volume, network, state, and health. Editing the
+manifest alone is detected by the process-bound digest; this is not a
+cryptographic boundary against malicious code running as the same Windows
+user. It cannot authorize a different database, host, image, or resource name.
+As with any Docker-based local harness, an operator with
+control of the authorized Docker daemon can create spoofed labels; the local
+Docker daemon and operator account remain part of the trust boundary. It
+requires a healthy container and the
+`formo3d_privilege_admin` setup identity.
+
+Every Docker invocation uses the explicit `--context desktop-linux` option.
+The script rejects `DOCKER_HOST`, a different `DOCKER_CONTEXT`, and Docker TLS
+environment overrides, then checks that the selected context endpoint is the
+approved local Docker Desktop Linux named pipe immediately before each CLI
+operation. This pins validation and execution to the same named context and
+rejects remote endpoints. As with any local Docker CLI workflow, another local
+process with permission to change Docker context configuration could race the
+endpoint check; run only in a trusted interactive account/session.
+
+Socket `psql` checks use the container's Unix socket and port `5432`. The
+wrapper never sets an empty `PGSERVICE`; it unsets `PGSERVICE` and
+`PGHOSTADDR` inside the container command, pins `PGSERVICEFILE` and
+`PGPASSFILE` to `/dev/null`, and supplies explicit host/port flags for TCP
+probes. The new disposable container is created with an explicit, read-only
+HBA file: local Unix-socket trust is separate for in-container administration,
+while IPv4 loopback, IPv6 loopback, and the final all-TCP rule require
+`scram-sha-256`. Before role changes, the script checks HBA parse errors,
+ordering and methods, then connects over both `127.0.0.1` and `::1`, verifies
+`inet_client_addr()` as observed by PostgreSQL, proves the bootstrap password
+works, and proves an incorrect password is rejected. Each runtime login is
+then checked the same way with its protected credential. Each identity is also
+tested against the disallowed `postgres` database. No password is placed in a command
+argument or emitted by the orchestrator. Password input is sent to `psql`
+through redirected stdin using `\password`; the helper's SQL transaction
+requests SCRAM-SHA-256. This must still be exercised with the actual PostgreSQL
+17.6 image before relying on the non-interactive prompt behavior, and server
+statement/audit logging must be checked for the deployment configuration.
+During each short authentication probe the selected password exists in the
+PowerShell and Docker exec process environments; other processes with
+equivalent local/daemon privileges may be able to inspect those environments.
+The workflow therefore assumes a trusted operator session and Docker daemon.
+The HBA file is mounted only by the UUID-run Compose profile at container
+creation. Existing/shared PostgreSQL containers and databases are never
+reconfigured by this policy.
+
+The action uses `01-provision-runtime-roles.sql` and
+`06-provision-integration-test-role.sql` only when all eight target roles are
+absent. An exact, already-provisioned attribute/membership set is accepted for
+recovery; partial or divergent states stop for manual review. LOGIN passwords
+come from the UUID-protected files managed by
+`PrivilegeHomologationRoleCredentials.psm1` (created through that module if no
+role-password Process pointers or prior role files exist; partial/existing
+files without a complete pointer set stop for review). For a fresh run, role
+creation and password assignment are in one PostgreSQL transaction. For an
+already-complete role state, password refresh is a separate transaction. No
+secret is put in a command argument or emitted by the orchestrator. Database
+CONNECT is granted with
+`03-grant-runtime-connect.psql`; the integration-test login receives CONNECT
+and CREATE only on this disposable database through
+`07-grant-run-integration-connect.psql`, which also revokes `PUBLIC CONNECT`
+and `PUBLIC TEMPORARY` on the disposable cluster's standard databases. The
+existing
+`04-grant-integration-connect.psql` remains restricted to
+`loja_3d_integration_test` and is not used here.
+
+Credential strings exist transiently in managed PowerShell memory. Byte and
+character buffers are cleared and local references are dropped, but immutable
+.NET strings cannot be guaranteed physically zeroized. Credential generation
+does not start child processes; only protected file paths are stored in
+Process-scoped environment variables.
+
+The grants are committed together in their own transaction, but PostgreSQL
+role creation/password changes, grants on a different database, and the later
+authentication/catalog probes cannot be one cross-connection transaction.
+Therefore the whole action is not globally atomic. A failure never writes a
+success marker or prints `provisioned=PASS`; it retains the run for inspection.
+Re-execution is safe only from the exact complete role/membership state or the
+entirely absent state: it reapplies the protected passwords and idempotent
+grants, then repeats every check. A partial or divergent role/membership
+inventory is rejected for manual review. Do not treat a failed run as rolled
+back; inspect it before retrying.
+
+Failure-state handling is deliberately phase-specific, not globally atomic:
+
+- Before role changes, failed environment creation or health validation leaves
+  its manifest and any UUID-owned resources for explicit inspection.
+- Fresh role creation and password assignment share one transaction. A
+  PostgreSQL error before commit rolls that transaction back; connection loss
+  around commit is ambiguous and must be inspected. Password refresh for an
+  already-complete role set is a separate transaction.
+- Database grants run in a later transaction/connection. A pre-commit failure
+  rolls back that grant transaction only; it does not undo committed role or
+  password changes.
+- Failures in final catalog, HBA, or authentication checks leave prior
+  committed phases intact. The script emits no success marker. Do not assume
+  rollback or auto-clean partial state; inspect and require the exact absent or
+  complete role state before a reviewed retry.
+
+After `CreateEnvironment` succeeds, review its sanitized output and the
+manifest's UUID/port. In the same PowerShell session, the operator may later
+run:
+
+```powershell
+pwsh -NoProfile -File .\ops\postgres\privilege-homologation.ps1 `
+  -Action ProvisionRoles `
+  -RunId $run `
+  -ConfirmDisposableEnvironment
+```
+
+This action does not run migrations, change database/schema ownership, create
+another database, or start application processes. It intentionally removes
+`PUBLIC CONNECT` and `PUBLIC TEMPORARY` from the disposable cluster's standard
+databases. It emits
+`provisioned=PASS` only after attributes, memberships, database ACLs, SCRAM
+verifier presence, every LOGIN connection, and migrator `SET ROLE` are checked.
+On failure it retains the disposable environment for explicit inspection; a
+retry is permitted only for the exact complete role state or the entirely
+absent role set.
+
 `formo3d_owner` is NOLOGIN. `formo3d_migrator` receives only a non-inheriting,
 non-admin membership that permits `SET ROLE formo3d_owner`. The migration CLI
 requires `MIGRATOR_DATABASE_URL` plus explicit `APP_ENV`, rejects any caller
@@ -50,9 +186,11 @@ compare it with `current_database()` before issuing a grant:
 - `04-grant-integration-connect.psql`: only
   `formo3d_integration_test`, and only on `loja_3d_integration_test`.
 
-These files grant CONNECT; they do not revoke `PUBLIC CONNECT` or inspect all
-databases. Before rollout, audit every connectable database and account for
-shared operator/service access. In particular, test
+The existing `03` and `04` templates grant CONNECT; they do not revoke
+`PUBLIC CONNECT` or inspect all databases. The UUID-run `07` template is
+separate and revokes PUBLIC CONNECT and TEMPORARY only in that explicitly
+disposable cluster. Before any non-disposable rollout, audit every connectable database
+and account for shared operator/service access. In particular, test
 `has_database_privilege('formo3d_integration_test', dbname, 'CONNECT')` for
 every non-integration database. The existing denial on `loja_3d_test` is an
 operator-confirmed fact, not proof about other databases.

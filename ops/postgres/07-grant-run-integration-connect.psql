@@ -1,0 +1,25 @@
+-- UUID-run disposable database only. Grants schema creation solely so the
+-- integration identity can create/drop its own TestSupport schemas.
+\set ON_ERROR_STOP on
+\if :{?expected_database}
+\else
+  \echo 'expected_database is required; no changes were made'
+  \quit 3
+\endif
+SELECT current_database() = 'formo3d_privilege_test'
+   AND current_database() = :'expected_database'
+   AND session_user = 'formo3d_privilege_admin' AS target_ok \gset
+\if :target_ok
+  REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+  REVOKE TEMPORARY ON DATABASE postgres FROM PUBLIC;
+  REVOKE CONNECT ON DATABASE template0 FROM PUBLIC;
+  REVOKE TEMPORARY ON DATABASE template0 FROM PUBLIC;
+  REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
+  REVOKE TEMPORARY ON DATABASE template1 FROM PUBLIC;
+  REVOKE CONNECT ON DATABASE formo3d_privilege_test FROM PUBLIC;
+  REVOKE TEMPORARY ON DATABASE formo3d_privilege_test FROM PUBLIC;
+  GRANT CONNECT, CREATE ON DATABASE formo3d_privilege_test TO formo3d_integration_test;
+\else
+  \echo 'UUID-run database or setup identity mismatch; no changes were made'
+  \quit 3
+\endif

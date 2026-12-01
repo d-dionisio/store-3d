@@ -12,7 +12,7 @@ func TestConcretePhaseDriverRequiresAllExplicitIdentitiesAndBootstrapper(t *test
 		if !ok {
 			return "", false
 		}
-		return "postgres://" + identityUser[id] + ":synthetic-secret@127.0.0.1:5434/formo3d_privilege_test?sslmode=disable", true
+		return "postgres://" + identityUser[id] + ":synthetic-secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable", true
 	}
 	driver := ConcretePhaseDriver{Lookup: lookup, BackendDir: "backend", ReportDir: "reports"}
 	if err := driver.ValidateConfiguration(context.Background(), reportRunID); err == nil {

@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	ExpectedHost       = "127.0.0.1"
-	ExpectedPort       = uint16(5434)
+	ExpectedHost = "127.0.0.1"
+	// Privilege-test runs use a fresh UUID-owned container on 5435. The legacy
+	// shared privilege-test target on 5434 is intentionally not accepted here.
+	ExpectedPort       = uint16(5435)
 	ExpectedDatabase   = "formo3d_privilege_test"
 	ExpectedVersionNum = 170006 // PostgreSQL 17.6
 	ExpectedMigration  = int64(31)

@@ -46,6 +46,15 @@ func migrationURL(getenv func(string) string) (string, error) {
 				return "", errors.New("privilege-test migrator URL contains an unapproved fallback")
 			}
 		}
+	case "privilege-test-run":
+		if poolConfig.Database != "formo3d_privilege_test" || poolConfig.Port != 5435 || poolConfig.Host != "127.0.0.1" {
+			return "", errors.New("run-scoped privilege-test migrations must target 127.0.0.1:5435/formo3d_privilege_test")
+		}
+		for _, fallback := range poolConfig.Fallbacks {
+			if fallback == nil || fallback.Host != "127.0.0.1" || fallback.Port != 5435 {
+				return "", errors.New("run-scoped privilege-test migrator URL contains an unapproved fallback")
+			}
+		}
 	case "development":
 		if !loopback(poolConfig.Host) || poolConfig.Port == 5433 || poolConfig.Database == "loja_3d" || poolConfig.Database == "loja_3d_test" || poolConfig.Database == "loja_3d_integration_test" {
 			return "", errors.New("development migrations must target a non-test local PostgreSQL database")

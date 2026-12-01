@@ -216,7 +216,7 @@ type ExecutionLock struct {
 }
 
 // AcquireExecutionLock uses exclusive file creation, so concurrent processes
-// cannot both claim fixed host port 5434. A stale lock is intentionally not
+// cannot both claim fixed host port 5435. A stale lock is intentionally not
 // stolen: an operator must inspect the manifest/resources and recover it.
 func AcquireExecutionLock(path, runID string) (*ExecutionLock, error) {
 	if path == "" || !validUUID.MatchString(runID) {

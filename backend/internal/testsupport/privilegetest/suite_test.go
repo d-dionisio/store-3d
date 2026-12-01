@@ -85,7 +85,7 @@ func completeSuiteEnvForTest() map[string]string {
 	env["PRIVILEGE_TEST_RUN_ID"] = reportRunID
 	env["PRIVILEGE_TEST_MFA_ENCRYPTION_KEY"] = SyntheticMFAEncryptionKey
 	for name, identity := range suiteDSNEnvironment {
-		env[name] = fmt.Sprintf("postgres://%s:synthetic-secret@127.0.0.1:5434/formo3d_privilege_test?sslmode=disable", identityUser[identity])
+		env[name] = fmt.Sprintf("postgres://%s:synthetic-secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable", identityUser[identity])
 	}
 	for _, name := range suiteFixtureVariables {
 		if strings.HasSuffix(name, "_ID") {

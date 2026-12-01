@@ -4,7 +4,7 @@ Status: harness e ciclo de preparação/descarte preparados; **homologação Pos
 
 ## Limite autorizado
 
-O harness aceita exclusivamente `127.0.0.1:5434/formo3d_privilege_test`, PostgreSQL **17.6** (`server_version_num=170006`) e `public.schema_migrations=(31,false)`. O novo orquestrador prepara esse mesmo tuple dentro de um container e volume com nomes UUID exclusivos por execução; o nome do database/porta permanecem fixos para compatibilidade com migrations e guards. Não usa `loja_3d_test`, `loja_3d_integration_test` nem qualquer container/volume previamente existente.
+O ambiente legado compartilhado permanece em `127.0.0.1:5434/formo3d_privilege_test` e não é reutilizado pelo novo orquestrador. As execuções UUID usam exclusivamente `127.0.0.1:5435/formo3d_privilege_test`, PostgreSQL **17.6** (`server_version_num=170006`) e, após uma etapa posterior e separada de inicialização, `public.schema_migrations=(31,false)`. Container, volume e rede recebem nomes e labels exclusivos por execução. O perfil novo usa ponteiros de credencial `PRIVILEGE_HOMOLOGATION_*`; não há fallback para os arquivos do alvo antigo.
 
 Esta rota usa `public` porque as migrations oficiais 000030/000031 qualificam esse schema e instalam ali as funções/ACLs que os testes de privilégio exercitam. Não são executadas migrations por teste. A fronteira de descarte é o database inteiro provisionado para esse propósito, combinado com UUIDs exclusivos e operações por identidade.
 

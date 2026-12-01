@@ -127,6 +127,55 @@ func TestMigrationURLPinsDisposablePrivilegeTarget(t *testing.T) {
 	}
 }
 
+func TestRunScopedPrivilegeTestMigrationTargetIsExplicitAndIsolated(t *testing.T) {
+	valid := "postgres://formo3d_migrator:secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
+	if _, err := migrationURL(func(key string) string {
+		if key == "APP_ENV" {
+			return "privilege-test-run"
+		}
+		if key == "MIGRATOR_DATABASE_URL" {
+			return valid
+		}
+		return ""
+	}); err != nil {
+		t.Fatalf("approved UUID-run target rejected: %v", err)
+	}
+	for _, dsn := range []string{
+		"postgres://formo3d_migrator:secret@127.0.0.1:5434/formo3d_privilege_test?sslmode=disable",
+		"postgres://formo3d_migrator:secret@127.0.0.1:5435/loja_3d_test?sslmode=disable",
+		"postgres://formo3d_migrator:secret@localhost:5435/formo3d_privilege_test?sslmode=disable",
+	} {
+		if _, err := migrationURL(func(key string) string {
+			if key == "APP_ENV" {
+				return "privilege-test-run"
+			}
+			if key == "MIGRATOR_DATABASE_URL" {
+				return dsn
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("unapproved run-scoped migration target accepted: %s", strings.ReplaceAll(dsn, "secret", "[redacted]"))
+		}
+	}
+}
+
+func TestRunScopedPrivilegeTestMigrationProfileRejectsLegacyEndpoint(t *testing.T) {
+	dsn := "postgres://formo3d_migrator:secret@127.0.0.1:5434/formo3d_privilege_test?sslmode=disable"
+	_, err := migrationURL(func(key string) string {
+		switch key {
+		case "APP_ENV":
+			return "privilege-test-run"
+		case "MIGRATOR_DATABASE_URL":
+			return dsn
+		default:
+			return ""
+		}
+	})
+	if err == nil {
+		t.Fatal("legacy shared target crossed into the UUID-run migration profile")
+	}
+}
+
 func TestMigrationURLRequiresEnvironmentAndRejectsCommercialDevelopmentTarget(t *testing.T) {
 	url := "postgres://formo3d_migrator:secret@localhost:5432/loja_3d"
 	for _, env := range []string{"", "development"} {

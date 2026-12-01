@@ -19,7 +19,7 @@ func TestPlanEnvironmentUsesUniqueRunScopedResourcesAndPinnedTarget(t *testing.T
 	if err != nil {
 		t.Fatal("second valid UUID run ID rejected")
 	}
-	if plan.Container == other.Container || plan.Volume == other.Volume || plan.Port != 5434 ||
+	if plan.Container == other.Container || plan.Volume == other.Volume || plan.Port != 5435 ||
 		plan.Database != "formo3d_privilege_test" || plan.Host != "127.0.0.1" ||
 		plan.Image != "postgres:17.6" || plan.Migration != 31 || plan.ServerVersion != 170006 {
 		t.Fatal("environment plan did not pin the isolated homologation target")
@@ -34,23 +34,25 @@ func TestValidateOwnedResourceRequiresExactNameAndRunLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal("valid test plan rejected")
 	}
-	labels := map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindContainer}
-	if err := ValidateOwnedResource(plan, ResourceObservation{Name: plan.Container, Labels: labels}, ResourceKindContainer); err != nil {
+	labels := map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindContainer, ProjectLabel: ProjectLabelValue, PurposeLabel: PurposeLabelValue, OwnerLabel: OwnerLabelValue, DatabaseLabel: plan.Database, HostPortLabel: "5435"}
+	container := ResourceObservation{Name: plan.Container, Labels: labels, Image: plan.Image, PublishedHost: plan.Host, PublishedPort: plan.Port, Database: plan.Database, VolumeName: plan.Volume, NetworkName: plan.Network}
+	if err := ValidateOwnedResource(plan, container, ResourceKindContainer); err != nil {
 		t.Fatal("resource with exact run ownership rejected")
 	}
 	for _, got := range []ResourceObservation{
-		{Name: plan.Container, Labels: map[string]string{RunIDLabel: "another-run", ResourceKindLabel: ResourceKindContainer}},
+		{Name: plan.Container, Labels: map[string]string{RunIDLabel: "another-run", ResourceKindLabel: ResourceKindContainer, ProjectLabel: ProjectLabelValue, PurposeLabel: PurposeLabelValue, OwnerLabel: OwnerLabelValue, DatabaseLabel: plan.Database, HostPortLabel: "5435"}},
 		{Name: "formo3d-postgres-privilege-test", Labels: labels},
-		{Name: plan.Container, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindVolume}},
+		{Name: plan.Container, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindVolume, ProjectLabel: ProjectLabelValue, PurposeLabel: PurposeLabelValue, OwnerLabel: OwnerLabelValue}},
+		{Name: plan.Container, Labels: labels, Image: plan.Image, PublishedHost: plan.Host, PublishedPort: 5434, Database: plan.Database, VolumeName: plan.Volume, NetworkName: plan.Network},
 	} {
 		if err := ValidateOwnedResource(plan, got, ResourceKindContainer); err == nil {
 			t.Fatal("unowned or preexisting resource accepted")
 		}
 	}
-	if err := ValidateOwnedResource(plan, ResourceObservation{Name: plan.Volume, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindVolume}}, ResourceKindVolume); err != nil {
+	if err := ValidateOwnedResource(plan, ResourceObservation{Name: plan.Volume, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindVolume, ProjectLabel: ProjectLabelValue, PurposeLabel: PurposeLabelValue, OwnerLabel: OwnerLabelValue}}, ResourceKindVolume); err != nil {
 		t.Fatal("owned volume rejected")
 	}
-	if err := ValidateOwnedResource(plan, ResourceObservation{Name: plan.Network, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindNetwork}}, ResourceKindNetwork); err != nil {
+	if err := ValidateOwnedResource(plan, ResourceObservation{Name: plan.Network, Labels: map[string]string{RunIDLabel: plan.RunID, ResourceKindLabel: ResourceKindNetwork, ProjectLabel: ProjectLabelValue, PurposeLabel: PurposeLabelValue, OwnerLabel: OwnerLabelValue}}, ResourceKindNetwork); err != nil {
 		t.Fatal("owned network rejected")
 	}
 	forgedPlan := plan

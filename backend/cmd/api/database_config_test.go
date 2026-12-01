@@ -67,6 +67,26 @@ func TestLoadAPIDatabasesAcceptsDisposablePrivilegeTargetForAllPools(t *testing.
 	}
 }
 
+func TestLoadAPIDatabasesAcceptsOnlyExplicitRunScopedPrivilegeTarget(t *testing.T) {
+	env := validAPIDatabaseEnvironment()
+	env[apiDatabaseEnv] = "postgres://formo3d_api:secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
+	env[paymentAPIDatabaseEnv] = "postgres://formo3d_payment_api:secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
+	env[webhookIngressDatabaseEnv] = "postgres://formo3d_webhook_ingress:secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
+	databases, err := loadAPIDatabases("homologation", func(key string) string { return env[key] })
+	if err != nil {
+		t.Fatalf("explicit run-scoped destination rejected: %v", err)
+	}
+	for _, database := range []namedDatabase{databases.general, databases.payment, databases.webhook} {
+		if database.target.Host != "127.0.0.1" || database.target.Port != 5435 || database.target.Database != "formo3d_privilege_test" {
+			t.Fatal("pool did not retain the exact UUID-run destination")
+		}
+	}
+	env[webhookIngressDatabaseEnv] = strings.Replace(env[webhookIngressDatabaseEnv], ":5435/", ":5434/", 1)
+	if _, err := loadAPIDatabases("homologation", func(key string) string { return env[key] }); err == nil {
+		t.Fatal("mixed run-scoped and legacy environments were accepted")
+	}
+}
+
 func TestLoadAPIDatabasesRejectsWrongRoleTargetAndDoesNotFallBack(t *testing.T) {
 	cases := []struct{ name, key, value string }{
 		{"wrong role", paymentAPIDatabaseEnv, "postgres://formo3d_api:secret@localhost:5433/loja_3d_test"},

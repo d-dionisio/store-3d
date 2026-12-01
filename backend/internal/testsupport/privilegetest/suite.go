@@ -15,7 +15,7 @@ import (
 var suiteOrderNumber = regexp.MustCompile(`^[A-Za-z0-9._-]{1,80}$`)
 
 var suiteDSNEnvironment = map[string]Identity{
-	"PRIVILEGE_TEST_SETUP_DATABASE_URL":           Setup,
+		"PRIVILEGE_TEST_SETUP_DATABASE_URL":           Setup,
 	"PRIVILEGE_TEST_MIGRATOR_DATABASE_URL":        Migrator,
 	"PRIVILEGE_TEST_API_DATABASE_URL":             API,
 	"PRIVILEGE_TEST_PAYMENT_API_DATABASE_URL":     PaymentAPI,

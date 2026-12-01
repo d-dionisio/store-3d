@@ -113,6 +113,10 @@ func TestPrepareWorkerDatabaseHomologationGuard(t *testing.T) {
 	if _, target, result, err := prepareWorkerDatabase("homologation", postgres.Config{DatabaseURL: disposable}); err != nil || result != "approved" || target.Database != "formo3d_privilege_test" || target.Port != 5434 {
 		t.Fatal("explicit disposable privilege-test target rejected")
 	}
+	runScoped := "postgres://formo3d_email_worker:secret@127.0.0.1:5435/formo3d_privilege_test?sslmode=disable"
+	if _, target, result, err := prepareWorkerDatabase("homologation", postgres.Config{DatabaseURL: runScoped}); err != nil || result != "approved" || target.Database != "formo3d_privilege_test" || target.Port != 5435 {
+		t.Fatal("explicit UUID-run privilege-test target rejected")
+	}
 	for _, dsn := range []string{
 		"postgres://formo3d_email_worker:secret@localhost:5432/loja_3d_test",
 		"postgres://formo3d_email_worker:secret@localhost:5433/loja_3d",
@@ -121,6 +125,7 @@ func TestPrepareWorkerDatabaseHomologationGuard(t *testing.T) {
 		"postgres://formo3d_email_worker:secret@localhost:5433/loja_3d_test?host=example.invalid",
 		"postgres://formo3d_email_worker:secret@127.0.0.1:5433/formo3d_privilege_test",
 		"postgres://formo3d_email_worker:secret@127.0.0.1:5434/other_test",
+		"postgres://formo3d_email_worker:secret@127.0.0.1:5435/other_test",
 		"postgres://formo3d_privilege_admin:secret@127.0.0.1:5434/formo3d_privilege_test",
 	} {
 		if _, _, result, err := prepareWorkerDatabase("homologation", postgres.Config{DatabaseURL: dsn}); err == nil || result != "rejected" {

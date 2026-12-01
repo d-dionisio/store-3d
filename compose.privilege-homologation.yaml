@@ -1,19 +1,28 @@
 services:
   postgres:
     image: postgres:17.6
-    container_name: ${PRIVILEGE_TEST_CONTAINER_NAME:?unique run container name required}
+    container_name: ${PRIVILEGE_HOMOLOGATION_CONTAINER_NAME:?unique run container name required}
     restart: "no"
     labels:
-      com.formo3d.privilege-test.run-id: ${PRIVILEGE_TEST_RUN_ID:?UUID run ID required}
+      com.formo3d.privilege-test.run-id: ${PRIVILEGE_HOMOLOGATION_RUN_ID:?UUID run ID required}
       com.formo3d.privilege-test.resource-kind: postgres-container
+      com.formo3d.project: site-store-3d
+      com.formo3d.purpose: postgres-privilege-homologation
+      com.formo3d.owner: privilege-test-harness
+      com.formo3d.database: formo3d_privilege_test
+      com.formo3d.host-port: "${PRIVILEGE_HOMOLOGATION_PORT:?dedicated host port required}"
+      com.formo3d.created-by: CreateEnvironment
     environment:
       POSTGRES_DB: formo3d_privilege_test
       POSTGRES_USER: formo3d_privilege_admin
       POSTGRES_PASSWORD_FILE: /run/secrets/bootstrap_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
     ports:
-      - "127.0.0.1:${PRIVILEGE_TEST_PORT:?dedicated host port required}:5432"
+      - "127.0.0.1:${PRIVILEGE_HOMOLOGATION_PORT:?dedicated host port required}:5432"
     volumes:
       - privilege_data:/var/lib/postgresql/data
+      - ./ops/postgres/privilege-homologation.pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     secrets:
       - bootstrap_password
     networks:
@@ -28,15 +37,19 @@ services:
 volumes:
   privilege_data:
     external: true
-    name: ${PRIVILEGE_TEST_VOLUME_NAME:?unique run volume required}
+    name: ${PRIVILEGE_HOMOLOGATION_VOLUME_NAME:?unique run volume required}
 
 networks:
   isolated:
-    name: ${PRIVILEGE_TEST_NETWORK_NAME:?unique run network required}
+    name: ${PRIVILEGE_HOMOLOGATION_NETWORK_NAME:?unique run network required}
     labels:
-      com.formo3d.privilege-test.run-id: ${PRIVILEGE_TEST_RUN_ID:?UUID run ID required}
+      com.formo3d.privilege-test.run-id: ${PRIVILEGE_HOMOLOGATION_RUN_ID:?UUID run ID required}
       com.formo3d.privilege-test.resource-kind: postgres-network
+      com.formo3d.project: site-store-3d
+      com.formo3d.purpose: postgres-privilege-homologation
+      com.formo3d.owner: privilege-test-harness
+      com.formo3d.created-by: CreateEnvironment
 
 secrets:
   bootstrap_password:
-    file: ${PRIVILEGE_TEST_BOOTSTRAP_PASSWORD_FILE:?external bootstrap secret file required}
+    file: ${PRIVILEGE_HOMOLOGATION_BOOTSTRAP_PASSWORD_FILE:?external bootstrap secret file required}

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"net"
@@ -15,7 +16,18 @@ type Config struct {
 	NextUpstream, APIUpstream *url.URL
 	PublicHost, AdminHost     string
 	LocalAccessToken          string
+	RequireAccess             bool
+	AccessVerifier            AccessTokenVerifier
 }
+
+// AccessTokenVerifier verifies a Cloudflare Access assertion cryptographically.
+// It deliberately returns no identity data: application authorization remains
+// based on the application's own authenticated session and RBAC.
+type AccessTokenVerifier interface {
+	Verify(context.Context, string) error
+}
+
+const maxAccessAssertionBytes = 16 << 10
 
 func ParseUpstream(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
@@ -36,6 +48,15 @@ func proxy(upstream *url.URL) http.Handler {
 		director(r)
 		r.Header.Del("X-Local-Zero-Trust")
 		r.Header.Del("Authorization")
+		// These headers are claims about the edge identity. They are never
+		// forwarded from an untrusted request to the application upstream.
+		for _, header := range []string{
+			"Cf-Access-Jwt-Assertion", "Cf-Access-Authenticated-User-Email",
+			"Cf-Access-Authenticated-User-Id", "Cf-Access-Client-Id",
+			"Cf-Access-Client-Secret", "X-Forwarded-User", "X-Auth-Request-Email",
+		} {
+			r.Header.Del(header)
+		}
 	}
 	p.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -136,8 +157,20 @@ func Admin(config Config) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if config.LocalAccessToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Local-Zero-Trust")), []byte(config.LocalAccessToken)) != 1 {
-			http.Error(w, "zero trust access required", http.StatusUnauthorized)
+		if config.RequireAccess {
+			assertions := r.Header.Values("Cf-Access-Jwt-Assertion")
+			if len(assertions) != 1 || assertions[0] == "" || len(assertions[0]) > maxAccessAssertionBytes || config.AccessVerifier == nil || config.AccessVerifier.Verify(r.Context(), assertions[0]) != nil {
+				http.Error(w, "zero trust access required", http.StatusUnauthorized)
+				return
+			}
+		} else if config.LocalAccessToken != "" {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Local-Zero-Trust")), []byte(config.LocalAccessToken)) != 1 {
+				http.Error(w, "zero trust access required", http.StatusUnauthorized)
+				return
+			}
+		} else {
+			// A misconfigured gateway must not expose the administrative surface.
+			http.Error(w, "zero trust access is not configured", http.StatusUnauthorized)
 			return
 		}
 		p, ok := normalized(r.URL.EscapedPath())

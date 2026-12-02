@@ -1,0 +1,34 @@
+# Environment and secret material
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.password
+**/.pgpass
+**/secrets/**
+**/credentials/**
+
+# Repository metadata, local state, and documentation
+.git
+.github
+.codex
+.agents
+docs
+ops
+backups
+coverage.out
+*.log
+*.tmp
+*.swp
+
+# Go test-only material and local binaries
+**/*_test.go
+**/testdata
+**/tests
+internal/testsupport/**
+bin
+*.test

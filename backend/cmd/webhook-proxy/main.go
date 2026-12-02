@@ -96,7 +96,13 @@ func remoteIP(remoteAddr string) string {
 }
 
 func main() {
+	listenHost := envOrDefault("WEBHOOK_PROXY_HOST", "127.0.0.1")
 	port := envOrDefault("WEBHOOK_PROXY_PORT", "8090")
+	listenAddress, err := parseLoopbackListenAddress(listenHost, port)
+	if err != nil {
+		slog.Error("invalid webhook proxy listen address", "error", err)
+		os.Exit(1)
+	}
 	upstream, err := parseLoopbackUpstream(envOrDefault("WEBHOOK_PROXY_UPSTREAM", "http://127.0.0.1:8080"))
 	if err != nil {
 		slog.Error("invalid webhook proxy configuration", "error", err)
@@ -109,7 +115,7 @@ func main() {
 	}
 
 	server := &http.Server{
-		Addr:              ":" + port,
+		Addr:              listenAddress,
 		Handler:           newHandler(upstream, limit),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -140,6 +146,18 @@ func main() {
 		slog.Error("webhook proxy shutdown failed")
 		os.Exit(1)
 	}
+}
+
+func parseLoopbackListenAddress(host, rawPort string) (string, error) {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil || !ip.IsLoopback() || strings.TrimSpace(host) != host {
+		return "", errors.New("WEBHOOK_PROXY_HOST must be an explicit loopback IP address")
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != rawPort {
+		return "", errors.New("WEBHOOK_PROXY_PORT must be a valid TCP port")
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }
 
 func parseLoopbackUpstream(raw string) (*url.URL, error) {

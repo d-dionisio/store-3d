@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -102,6 +104,77 @@ func TestConfiguredHostCannotBeSpoofed(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("spoofed host=%d", rec.Code)
+	}
+}
+
+type accessVerifierStub struct {
+	want string
+	err  error
+}
+
+func (v accessVerifierStub) Verify(_ context.Context, token string) error {
+	if v.err != nil || token != v.want {
+		return errors.New("invalid assertion")
+	}
+	return nil
+}
+
+func TestAdminGatewayRequiresVerifiedAccessAndStripsIdentityHeaders(t *testing.T) {
+	var forwarded http.Header
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer next.Close()
+	nextURL, _ := url.Parse(next.URL)
+	api, apiServer := upstream(t, http.StatusOK)
+	defer apiServer.Close()
+	handler := Admin(Config{
+		NextUpstream: nextURL, APIUpstream: api,
+		RequireAccess: true, AccessVerifier: accessVerifierStub{want: "signed-valid-token"},
+	})
+
+	for _, assertion := range []string{"", "forged-token"} {
+		req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		if assertion != "" {
+			req.Header.Set("Cf-Access-Jwt-Assertion", assertion)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unverified assertion %q returned %d", assertion, rec.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.Header.Set("Cf-Access-Jwt-Assertion", "signed-valid-token")
+	req.Header.Set("Cf-Access-Authenticated-User-Email", "forged@example.test")
+	req.Header.Set("X-Forwarded-User", "forged@example.test")
+	req.Header.Set("Authorization", "Bearer browser-token")
+	req.AddCookie(&http.Cookie{Name: "admin_session", Value: "session"})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid assertion returned %d", rec.Code)
+	}
+	for _, header := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Authenticated-User-Email", "X-Forwarded-User", "Authorization"} {
+		if forwarded.Get(header) != "" {
+			t.Errorf("untrusted identity header %s reached Next upstream", header)
+		}
+	}
+	if forwarded.Get("Cookie") == "" {
+		t.Fatal("application session cookie must remain available to the application")
+	}
+}
+
+func TestAdminGatewayFailsClosedWithoutAnAuthenticationMechanism(t *testing.T) {
+	next, ns := upstream(t, http.StatusOK)
+	defer ns.Close()
+	api, as := upstream(t, http.StatusOK)
+	defer as.Close()
+	rec := httptest.NewRecorder()
+	Admin(Config{NextUpstream: next, APIUpstream: api}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unconfigured admin gateway returned %d", rec.Code)
 	}
 }
 func TestParseUpstreamRequiresLoopback(t *testing.T) {

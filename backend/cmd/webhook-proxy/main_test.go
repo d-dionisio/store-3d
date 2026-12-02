@@ -93,3 +93,25 @@ func TestUpstreamMustBeLoopback(t *testing.T) {
 		t.Fatalf("rejected loopback upstream: %v", err)
 	}
 }
+
+func TestWebhookProxyListenerMustBeLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		port string
+	}{
+		{"0.0.0.0", "8090"}, {"192.0.2.10", "8090"}, {"localhost", "8090"}, {"127.0.0.1", "0"},
+		{"127.0.0.1", "65536"}, {"127.0.0.1", "8090x"}, {" 127.0.0.1", "8090"},
+	} {
+		if _, err := parseLoopbackListenAddress(tc.host, tc.port); err == nil {
+			t.Errorf("accepted unsafe listen host=%q port=%q", tc.host, tc.port)
+		}
+	}
+	for _, tc := range []struct{ host, port, want string }{
+		{"127.0.0.1", "8090", "127.0.0.1:8090"}, {"::1", "8090", "[::1]:8090"},
+	} {
+		got, err := parseLoopbackListenAddress(tc.host, tc.port)
+		if err != nil || got != tc.want {
+			t.Errorf("parseLoopbackListenAddress(%q,%q)=(%q,%v), want %q", tc.host, tc.port, got, err, tc.want)
+		}
+	}
+}

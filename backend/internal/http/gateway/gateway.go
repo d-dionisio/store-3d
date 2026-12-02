@@ -9,12 +9,15 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
 	NextUpstream, APIUpstream *url.URL
 	PublicHost, AdminHost     string
+	PublicPort, AdminPort     string
+	ExternalScheme            string
 	LocalAccessToken          string
 	RequireAccess             bool
 	AccessVerifier            AccessTokenVerifier
@@ -30,38 +33,101 @@ type AccessTokenVerifier interface {
 const maxAccessAssertionBytes = 16 << 10
 
 func ParseUpstream(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" {
+	u, err := parseUpstreamOrigin(raw)
+	if err != nil {
 		return nil, errors.New("invalid upstream")
 	}
 	host, _, err := net.SplitHostPort(u.Host)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
 		return nil, errors.New("upstream must use an explicit loopback IP and port")
 	}
+	if err := validatePort(u.Port()); err != nil {
+		return nil, errors.New("upstream must use an explicit loopback IP and port")
+	}
 	return u, nil
 }
 
-func proxy(upstream *url.URL) http.Handler {
-	p := httputil.NewSingleHostReverseProxy(upstream)
-	director := p.Director
-	p.Director = func(r *http.Request) {
-		director(r)
-		r.Header.Del("X-Local-Zero-Trust")
-		r.Header.Del("Authorization")
-		// These headers are claims about the edge identity. They are never
-		// forwarded from an untrusted request to the application upstream.
-		for _, header := range []string{
-			"Cf-Access-Jwt-Assertion", "Cf-Access-Authenticated-User-Email",
-			"Cf-Access-Authenticated-User-Id", "Cf-Access-Client-Id",
-			"Cf-Access-Client-Secret", "X-Forwarded-User", "X-Auth-Request-Email",
-		} {
-			r.Header.Del(header)
+// ParseInternalUpstream permits only the explicitly configured Docker service
+// origin passed by the production composition; callers must not derive these
+// values from arbitrary request data.
+func ParseInternalUpstream(raw, serviceName, servicePort string) (*url.URL, error) {
+	u, err := parseUpstreamOrigin(raw)
+	if err != nil || !validInternalServiceName(serviceName) || validatePort(servicePort) != nil {
+		return nil, errors.New("invalid internal upstream")
+	}
+	if !strings.EqualFold(u.Hostname(), serviceName) || u.Port() != servicePort {
+		return nil, errors.New("upstream is not an authorized internal service origin")
+	}
+	return u, nil
+}
+
+func parseUpstreamOrigin(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return nil, errors.New("invalid upstream origin")
+	}
+	return u, nil
+}
+
+func validInternalServiceName(name string) bool {
+	if name == "" || len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	for _, char := range name {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-') {
+			return false
 		}
 	}
-	p.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
-		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+	return true
+}
+
+func validatePort(raw string) error {
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != raw {
+		return errors.New("invalid TCP port")
+	}
+	return nil
+}
+
+func proxy(upstream *url.URL, canonicalHost, externalScheme string) http.Handler {
+	if canonicalHost == "" {
+		canonicalHost = upstream.Host
+	}
+	p := &httputil.ReverseProxy{
+		Rewrite: func(request *httputil.ProxyRequest) {
+			request.SetURL(upstream)
+			request.SetXForwarded()
+			stripUntrustedProxyHeaders(request.Out.Header)
+			request.Out.Header.Set("X-Forwarded-Host", canonicalHost)
+			if ip := peerIP(request.In.RemoteAddr); ip != "" {
+				request.Out.Header.Set("X-Forwarded-For", ip)
+			}
+			request.Out.Header.Set("X-Forwarded-Proto", effectiveExternalScheme(request.In, externalScheme))
+			request.Out.Host = canonicalHost
+			request.Out.Header.Del("X-Local-Zero-Trust")
+			request.Out.Header.Del("Authorization")
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		},
 	}
 	return p
+}
+
+func stripUntrustedProxyHeaders(header http.Header) {
+	for name := range header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "cf-access-") ||
+			strings.HasPrefix(lower, "x-auth-request-") {
+			delete(header, name)
+		}
+	}
+	for _, name := range []string{
+		"Forwarded", "X-Real-IP", "CF-Connecting-IP", "X-Local-Zero-Trust",
+		"X-Remote-User", "Remote-User", "X-Authenticated-User", "X-Original-URL", "X-Rewrite-URL",
+	} {
+		header.Del(name)
+	}
 }
 
 func normalized(raw string) (string, bool) {
@@ -113,21 +179,88 @@ func secureHeaders(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-func hostAllowed(requestHost, configured string) bool {
+func hostAllowed(requestHost, configured, listenerPort string) bool {
+	host, port, ok := canonicalRequestHost(requestHost)
+	if !ok {
+		return false
+	}
+	if port != "" && port != "80" && port != "443" && port != listenerPort {
+		return false
+	}
 	if configured == "" {
 		return true
 	}
-	host := requestHost
-	if parsed, _, err := net.SplitHostPort(requestHost); err == nil {
-		host = parsed
+	configuredHost, _, configuredOK := canonicalRequestHost(configured)
+	return configuredOK && strings.EqualFold(host, configuredHost)
+}
+
+func canonicalRequestHost(value string) (host, port string, ok bool) {
+	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\x00,/@\\?# \t") {
+		return "", "", false
 	}
-	return strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(configured, "."))
+	host = value
+	if parsedHost, parsedPort, err := net.SplitHostPort(value); err == nil {
+		host, port = parsedHost, parsedPort
+		if port == "" {
+			return "", "", false
+		}
+		parsed, parseErr := strconv.Atoi(port)
+		if parseErr != nil || parsed < 1 || parsed > 65535 || strconv.Itoa(parsed) != port {
+			return "", "", false
+		}
+	} else if strings.Contains(value, ":") {
+		return "", "", false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return "", "", false
+	}
+	if net.ParseIP(host) != nil {
+		return host, port, true
+	}
+	if len(host) > 253 {
+		return "", "", false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", "", false
+		}
+		for _, char := range label {
+			if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-') {
+				return "", "", false
+			}
+		}
+	}
+	return host, port, true
+}
+
+func peerIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+func effectiveExternalScheme(request *http.Request, configured string) string {
+	if configured == "https" || configured == "http" {
+		return configured
+	}
+	if request.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 func Public(config Config) http.Handler {
-	nextProxy, apiProxy := proxy(config.NextUpstream), proxy(config.APIUpstream)
+	nextProxy := proxy(config.NextUpstream, canonicalUpstreamHost(config.PublicHost, config.NextUpstream), config.ExternalScheme)
+	apiProxy := proxy(config.APIUpstream, canonicalUpstreamHost(config.PublicHost, config.APIUpstream), config.ExternalScheme)
 	return secureHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !hostAllowed(r.Host, config.PublicHost) {
+		if !hostAllowed(r.Host, config.PublicHost, config.PublicPort) {
 			http.NotFound(w, r)
 			return
 		}
@@ -150,10 +283,18 @@ func Public(config Config) http.Handler {
 	}))
 }
 
+func canonicalUpstreamHost(configured string, upstream *url.URL) string {
+	if configured != "" {
+		return configured
+	}
+	return upstream.Host
+}
+
 func Admin(config Config) http.Handler {
-	nextProxy, apiProxy := proxy(config.NextUpstream), proxy(config.APIUpstream)
+	nextProxy := proxy(config.NextUpstream, canonicalUpstreamHost(config.AdminHost, config.NextUpstream), config.ExternalScheme)
+	apiProxy := proxy(config.APIUpstream, canonicalUpstreamHost(config.AdminHost, config.APIUpstream), config.ExternalScheme)
 	return secureHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !hostAllowed(r.Host, config.AdminHost) {
+		if !hostAllowed(r.Host, config.AdminHost, config.AdminPort) {
 			http.NotFound(w, r)
 			return
 		}

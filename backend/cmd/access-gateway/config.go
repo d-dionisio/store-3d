@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -18,25 +19,50 @@ func loadRuntimeConfig(getenv func(string) string) (runtimeConfig, error) {
 	if getenv == nil {
 		return runtimeConfig{}, errors.New("gateway environment lookup is unavailable")
 	}
-	next, err := gateway.ParseUpstream(envLookup(getenv, "GATEWAY_NEXT_UPSTREAM", "http://127.0.0.1:3000"))
+	appEnv := envLookup(getenv, "APP_ENV", "development")
+	if appEnv != "development" && appEnv != "homologation" && appEnv != "production" {
+		return runtimeConfig{}, errors.New("APP_ENV must be development, homologation or production")
+	}
+
+	nextRaw := envLookup(getenv, "GATEWAY_NEXT_UPSTREAM", "http://127.0.0.1:3000")
+	apiRaw := envLookup(getenv, "GATEWAY_API_UPSTREAM", "http://127.0.0.1:8080")
+	var next, api *url.URL
+	var err error
+	if appEnv == "production" {
+		nextRaw = envLookup(getenv, "GATEWAY_NEXT_UPSTREAM", "http://frontend:3000")
+		apiRaw = envLookup(getenv, "GATEWAY_API_UPSTREAM", "http://api:8080")
+		next, err = gateway.ParseInternalUpstream(nextRaw, "frontend", "3000")
+	} else {
+		next, err = gateway.ParseUpstream(nextRaw)
+	}
 	if err != nil {
 		return runtimeConfig{}, errors.New("invalid Next upstream")
 	}
-	api, err := gateway.ParseUpstream(envLookup(getenv, "GATEWAY_API_UPSTREAM", "http://127.0.0.1:8080"))
+	if appEnv == "production" {
+		api, err = gateway.ParseInternalUpstream(apiRaw, "api", "8080")
+	} else {
+		api, err = gateway.ParseUpstream(apiRaw)
+	}
 	if err != nil {
 		return runtimeConfig{}, errors.New("invalid API upstream")
 	}
-	publicAddress, publicAddressErr := canonicalLoopbackAddress(envLookup(getenv, "PUBLIC_GATEWAY_ADDR", "127.0.0.1:8081"))
-	adminAddress, adminAddressErr := canonicalLoopbackAddress(envLookup(getenv, "ADMIN_GATEWAY_ADDR", "127.0.0.1:8082"))
+	publicAddress, publicAddressErr := canonicalGatewayAddress(envLookup(getenv, "PUBLIC_GATEWAY_ADDR", "127.0.0.1:8081"), appEnv)
+	adminAddress, adminAddressErr := canonicalGatewayAddress(envLookup(getenv, "ADMIN_GATEWAY_ADDR", "127.0.0.1:8082"), appEnv)
 	if publicAddressErr != nil || adminAddressErr != nil || publicAddress == adminAddress {
-		return runtimeConfig{}, errors.New("gateways must bind to distinct explicit loopback addresses")
+		return runtimeConfig{}, errors.New("gateways must bind to distinct authorized addresses")
 	}
+	_, publicPort, _ := net.SplitHostPort(publicAddress)
+	_, adminPort, _ := net.SplitHostPort(adminAddress)
 
-	appEnv := envLookup(getenv, "APP_ENV", "development")
 	localToken := getenv("ZERO_TRUST_LOCAL_TOKEN")
+	externalScheme := ""
+	if appEnv == "production" {
+		externalScheme = "https"
+	}
 	config := gateway.Config{
 		NextUpstream: next, APIUpstream: api,
 		PublicHost: getenv("PUBLIC_HOSTNAME"), AdminHost: getenv("ADMIN_HOSTNAME"),
+		PublicPort: publicPort, AdminPort: adminPort, ExternalScheme: externalScheme,
 	}
 	switch appEnv {
 	case "development", "homologation":
@@ -58,21 +84,23 @@ func loadRuntimeConfig(getenv func(string) string) (runtimeConfig, error) {
 		}
 		config.RequireAccess = true
 		config.AccessVerifier = verifier
-	default:
-		return runtimeConfig{}, errors.New("APP_ENV must be development, homologation or production")
 	}
 	return runtimeConfig{gateway: config, publicAddress: publicAddress, adminAddress: adminAddress}, nil
 }
 
-func canonicalLoopbackAddress(value string) (string, error) {
+func canonicalGatewayAddress(value, appEnv string) (string, error) {
 	host, rawPort, err := net.SplitHostPort(value)
 	if err != nil || strings.TrimSpace(value) != value {
 		return "", errors.New("invalid listener address")
 	}
 	ip := net.ParseIP(host)
 	port, portErr := strconv.Atoi(rawPort)
-	if ip == nil || !ip.IsLoopback() || portErr != nil || port < 1 || port > 65535 || strconv.Itoa(port) != rawPort {
-		return "", errors.New("listener must use a loopback IP and valid port")
+	if portErr != nil || port < 1 || port > 65535 || strconv.Itoa(port) != rawPort {
+		return "", errors.New("listener must use an authorized IP and valid port")
+	}
+	containerBind := appEnv == "production" && host == "0.0.0.0"
+	if ip == nil || (!ip.IsLoopback() && !containerBind) {
+		return "", errors.New("listeners may bind container interfaces only in production")
 	}
 	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }

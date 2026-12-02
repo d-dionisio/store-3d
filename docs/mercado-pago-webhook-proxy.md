@@ -1,22 +1,30 @@
 # Proxy restrito do webhook Mercado Pago
 
-O comando `backend/cmd/webhook-proxy` existe apenas para validação externa temporária. Ele encaminha uma única combinação:
+O comando `backend/cmd/webhook-proxy` encaminha uma única combinação:
 
 ```text
 POST /api/v1/webhooks/mercado-pago
 ```
 
-Qualquer outra rota recebe `404`; outro método recebe `405`. O proxy limita o corpo a 64 KiB, aplica limite por IP, remove `Authorization` e `Cookie`, preserva `X-Signature`, `X-Request-Id` e a query `data.id`, e aceita somente uma API upstream em loopback. Corpo, assinatura e credenciais não são registrados.
+Qualquer outra rota recebe `404`; outro método recebe `405`. O proxy limita o corpo (inclusive chunked) a 64 KiB antes de encaminhar, aplica limites por cliente e global, remove `Authorization`, `Cookie` e cabeçalhos de encaminhamento recebidos, preserva `X-Signature`, `X-Request-Id` e a query `data.id`, e responde com erro genérico se o upstream falhar. Em produção, o upstream permitido é o serviço interno `api:8080`; fora dela, permanece loopback. Corpo, assinatura e credenciais não são registrados.
 
 ```mermaid
 flowchart LR
-  MP[Mercado Pago] -->|HTTPS| T[Túnel autorizado]
-  T -->|localhost:8090| P[Webhook proxy]
-  P -->|somente POST da rota permitida| API[API Go localhost:8080]
+  MP[Mercado Pago] -->|HTTPS| T[Cloudflare Tunnel]
+  T -->|rede privada| N[Nginx]
+  N -->|XFF sobrescrito; IP estável confiável| P[Webhook proxy]
+  P -->|somente POST da rota permitida| API[API Go]
   P -. 404 .-> B[demais rotas]
 ```
 
-O HTTPS termina no provedor do túnel. O salto do proxy para a API permanece exclusivamente em loopback. Este projeto não inicia nem configura um túnel automaticamente.
+### Premissas de confiança na infraestrutura
+
+- O Cloudflare Tunnel deve encaminhar somente ao Nginx privado; não publicar diretamente as portas do Gateway, Webhook Proxy ou API. O Webhook Proxy e a API devem compartilhar apenas a rede privada necessária, sem porta de host publicada.
+- Nginx deve aceitar tráfego de origem somente do conector `cloudflared`/rede autorizada e sobrescrever (não anexar) `X-Forwarded-For` com um único endereço validado. Se o endereço original vier de `CF-Connecting-IP`, Nginx só pode usá-lo depois de garantir que a requisição veio pelo Tunnel confiável; nunca confiar nesse cabeçalho em ingresso público direto.
+- Em `APP_ENV=production`, `WEBHOOK_PROXY_TRUSTED_PROXY_IP` é obrigatório e deve ser o IP privado estável exato do Nginx visto no `RemoteAddr` pelo Webhook Proxy. O processo rejeita conexão de qualquer outro peer e aceita apenas um `X-Forwarded-For` contendo um IP literal, sem lista. Sem proxy confiável em desenvolvimento/homologação, a chave de rate limit é o IP do socket peer; cabeçalhos encaminhados são ignorados.
+- Limites padrão: 60 requisições por minuto por IP e 600 por minuto globais. Cada mapa mantém no máximo 1.024 chaves por janela; novas chaves são negadas ao atingir o teto. O limite global protege capacidade, mas os valores ainda precisam ser ajustados a partir de tráfego Sandbox/retries observados antes da exposição. Limites muito baixos podem causar 429 legítimo.
+- A API continua sendo a autoridade para HMAC, timestamp, deduplicação e validade financeira. O proxy não valida nem substitui a assinatura do Mercado Pago.
+- O HTTPS termina na infraestrutura de ingresso. A rede entre Nginx, Webhook Proxy e API deve ser isolada e não publicada. Este projeto não inicia nem configura um túnel automaticamente.
 
 ## Validação local antes da exposição
 

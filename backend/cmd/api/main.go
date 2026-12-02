@@ -38,9 +38,13 @@ import (
 
 func main() {
 	port := envOrDefault("HTTP_PORT", "8080")
-	host := envOrDefault("HTTP_HOST", "127.0.0.1")
-	frontendOrigin := envOrDefault("FRONTEND_ORIGIN", "http://localhost:3000")
 	appEnv := envOrDefault("APP_ENV", "development")
+	host, hostErr := resolveHTTPListenHost(appEnv, os.Getenv("HTTP_HOST"))
+	if hostErr != nil {
+		slog.Error("HTTP listen configuration rejected", "reason", hostErr.Error())
+		os.Exit(1)
+	}
+	frontendOrigin := envOrDefault("FRONTEND_ORIGIN", "http://localhost:3000")
 	databases, err := loadAPIDatabases(appEnv, os.Getenv)
 	if err != nil {
 		slog.Error("API database configuration rejected", "reason", err.Error())
@@ -272,6 +276,26 @@ func main() {
 	}
 
 	slog.Info("API stopped")
+}
+
+func resolveHTTPListenHost(appEnv, configured string) (string, error) {
+	if configured == "" {
+		return "127.0.0.1", nil
+	}
+	if configured == "localhost" {
+		return configured, nil
+	}
+	ip := net.ParseIP(configured)
+	if ip == nil {
+		return "", errors.New("HTTP_HOST must be localhost or an explicit IP address")
+	}
+	if ip.IsLoopback() {
+		return ip.String(), nil
+	}
+	if configured == "0.0.0.0" && appEnv == "production" {
+		return configured, nil
+	}
+	return "", errors.New("HTTP_HOST may bind non-loopback interfaces only as 0.0.0.0 in production")
 }
 
 func envOrDefault(key, fallback string) string {

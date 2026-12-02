@@ -20,10 +20,14 @@ import (
 )
 
 const (
-	maxJWKSBytes = 1 << 20
-	maxJWTBytes  = maxAccessAssertionBytes
-	keyCacheTTL  = 10 * time.Minute
-	clockSkew    = 60 * time.Second
+	maxJWKSBytes       = 1 << 20
+	maxJWTBytes        = maxAccessAssertionBytes
+	keyCacheTTL        = 10 * time.Minute
+	clockSkew          = 60 * time.Second
+	jwksTimeout        = 5 * time.Second
+	unknownKIDCooldown = 5 * time.Second
+	unknownKIDCacheTTL = 5 * time.Second
+	maxNegativeKIDs    = 256
 )
 
 var teamSlugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -38,10 +42,12 @@ type CloudflareAccessVerifier struct {
 	client   *http.Client
 	now      func() time.Time
 
-	mu        sync.RWMutex
-	keys      map[string]*rsa.PublicKey
-	keysUntil time.Time
-	refreshMu sync.Mutex
+	mu                 sync.RWMutex
+	keys               map[string]*rsa.PublicKey
+	keysUntil          time.Time
+	refreshMu          sync.Mutex
+	negativeKIDs       map[string]time.Time
+	nextUnknownRefresh time.Time
 }
 
 func NewCloudflareAccessVerifier(teamName, audience string, client *http.Client) (*CloudflareAccessVerifier, error) {
@@ -54,6 +60,9 @@ func NewCloudflareAccessVerifier(teamName, audience string, client *http.Client)
 		client = &http.Client{Timeout: 5 * time.Second}
 	}
 	clientCopy := *client
+	if clientCopy.Timeout <= 0 || clientCopy.Timeout > jwksTimeout {
+		clientCopy.Timeout = jwksTimeout
+	}
 	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 	return newCloudflareAccessVerifier(
 		"https://"+teamName+".cloudflareaccess.com",
@@ -175,16 +184,19 @@ func (v *CloudflareAccessVerifier) publicKey(ctx context.Context, keyID string) 
 	if valid {
 		return key, nil
 	}
-	if err := v.refreshKeys(ctx, key == nil || !valid); err != nil {
-		return nil, err
+	if !valid {
+		if err := v.refreshKeys(ctx, false); err != nil {
+			return nil, err
+		}
 	}
 	v.mu.RLock()
 	key = v.keys[keyID]
+	valid = key != nil && v.now().Before(v.keysUntil)
 	v.mu.RUnlock()
-	if key == nil {
-		return nil, errors.New("Cloudflare Access signing key not found")
+	if valid {
+		return key, nil
 	}
-	return key, nil
+	return v.refreshUnknownKey(ctx, keyID)
 }
 
 func (v *CloudflareAccessVerifier) refreshKeys(ctx context.Context, force bool) error {
@@ -196,7 +208,79 @@ func (v *CloudflareAccessVerifier) refreshKeys(ctx context.Context, force bool) 
 	if valid && !force {
 		return nil
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, v.keysURL, nil)
+	return v.fetchKeysLocked(ctx)
+}
+
+func (v *CloudflareAccessVerifier) refreshUnknownKey(ctx context.Context, keyID string) (*rsa.PublicKey, error) {
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	now := v.now()
+	v.mu.RLock()
+	key := v.keys[keyID]
+	valid := key != nil && now.Before(v.keysUntil)
+	v.mu.RUnlock()
+	if valid {
+		return key, nil
+	}
+	if v.negativeKIDs == nil {
+		v.negativeKIDs = make(map[string]time.Time)
+	}
+	if expires, found := v.negativeKIDs[keyID]; found {
+		if now.Before(expires) {
+			return nil, errors.New("Cloudflare Access signing key not found")
+		}
+		delete(v.negativeKIDs, keyID)
+	}
+	if now.Before(v.nextUnknownRefresh) {
+		v.rememberUnknownKIDLocked(keyID, now.Add(unknownKIDCacheTTL))
+		return nil, errors.New("Cloudflare Access signing key refresh is cooling down")
+	}
+	v.nextUnknownRefresh = now.Add(unknownKIDCooldown)
+	if err := v.fetchKeysLocked(ctx); err != nil {
+		v.rememberUnknownKIDLocked(keyID, v.now().Add(unknownKIDCacheTTL))
+		return nil, err
+	}
+	v.mu.RLock()
+	key = v.keys[keyID]
+	valid = key != nil && v.now().Before(v.keysUntil)
+	v.mu.RUnlock()
+	if valid {
+		return key, nil
+	}
+	v.rememberUnknownKIDLocked(keyID, v.now().Add(unknownKIDCacheTTL))
+	return nil, errors.New("Cloudflare Access signing key not found")
+}
+
+func (v *CloudflareAccessVerifier) rememberUnknownKIDLocked(keyID string, expires time.Time) {
+	if v.negativeKIDs == nil {
+		v.negativeKIDs = make(map[string]time.Time)
+	}
+	now := v.now()
+	for existing, deadline := range v.negativeKIDs {
+		if !now.Before(deadline) {
+			delete(v.negativeKIDs, existing)
+		}
+	}
+	if _, exists := v.negativeKIDs[keyID]; !exists && len(v.negativeKIDs) >= maxNegativeKIDs {
+		var oldestKey string
+		var oldestExpiry time.Time
+		for existing, deadline := range v.negativeKIDs {
+			if oldestKey == "" || deadline.Before(oldestExpiry) {
+				oldestKey, oldestExpiry = existing, deadline
+			}
+		}
+		delete(v.negativeKIDs, oldestKey)
+	}
+	v.negativeKIDs[keyID] = expires
+}
+
+// fetchKeysLocked replaces the cache only after receiving a complete, valid
+// JWKS document. Callers must hold refreshMu.
+func (v *CloudflareAccessVerifier) fetchKeysLocked(ctx context.Context) error {
+	requestContext, cancel := context.WithTimeout(ctx, jwksTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, v.keysURL, nil)
 	if err != nil {
 		return errors.New("Cloudflare Access key request could not be created")
 	}
@@ -236,6 +320,8 @@ func (v *CloudflareAccessVerifier) refreshKeys(ctx context.Context, force bool) 
 	v.keys = keys
 	v.keysUntil = v.now().Add(keyCacheTTL)
 	v.mu.Unlock()
+	v.nextUnknownRefresh = v.now().Add(unknownKIDCooldown)
+	clear(v.negativeKIDs)
 	return nil
 }
 

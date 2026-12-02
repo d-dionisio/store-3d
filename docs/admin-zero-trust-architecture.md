@@ -28,7 +28,7 @@ flowchart LR
 
 - O gateway público bloqueia `/admin`, descendentes, `/api/v1/admin` e descendentes para qualquer método, inclusive variantes percent-encoded, segmentos `..`, barra invertida e host incorreto.
 - O gateway administrativo só aceita páginas `/admin*`, assets necessários e `/api/v1/admin*`; rotas públicas, cliente e webhook não atravessam esse ingresso.
-- Cloudflare Access é a primeira camada do hostname administrativo. Além da política na borda, `cloudflared` valida criptograficamente o JWT e o audience configurado antes de encaminhar. A sessão interna, RBAC e CSRF continuam sendo a segunda camada; cabeçalhos enviados pelo navegador não concedem privilégios.
+- Cloudflare Access é a primeira camada do hostname administrativo. `cloudflared` valida criptograficamente o JWT e o audience configurado antes de encaminhar, e o Access Gateway valida novamente assinatura, emissor, audience e validade do `Cf-Access-Jwt-Assertion` em produção. A sessão interna, RBAC e CSRF continuam sendo outra camada; hostname ou cabeçalho sem assinatura válida não concede acesso.
 - API, gateways, webhook proxy e banco escutam somente em loopback. O Tunnel inicia conexão de saída; não há porta de origem aberta à Internet.
 - O Next aplica uma verificação adicional por hostname em `src/proxy.ts`. Ela é defesa em profundidade, não substitui o gateway.
 
@@ -56,9 +56,9 @@ Código JavaScript nunca deve conter segredo. Mesmo assim, a estratégia de dois
 - O hostname administrativo deve ter política Access default-deny e allowlist explícita. Não criar bypass público.
 - MFA deve ser exigido pelo provedor de identidade no Access. A autenticação interna ainda não possui MFA próprio; isso é um bloqueador de produção para o requisito de MFA nas duas camadas.
 - Em desenvolvimento, o gateway administrativo requer `ZERO_TRUST_LOCAL_TOKEN`. Esse token é apenas um mecanismo local de homologação e é proibido pelo processo em `APP_ENV=production`.
-- Em produção, o origin precisa permanecer inalcançável fora do Tunnel. A regra `originRequest.access.required` faz o próprio `cloudflared` validar assinatura e audience do `Cf-Access-Jwt-Assertion`; confiar apenas na presença do cabeçalho é proibido. Se outro conector substituir `cloudflared`, ele deverá oferecer validação criptográfica equivalente.
+- Em produção, o origin precisa permanecer inalcançável fora do Tunnel. A regra `originRequest.access.required` faz o próprio `cloudflared` validar assinatura e audience; o Gateway repete a validação via JWKS HTTPS do team configurado e falha fechado se não puder validá-la. `CLOUDFLARE_ACCESS_TEAM` e `CLOUDFLARE_ACCESS_AUD` são obrigatórios em `APP_ENV=production`; chaves são limitadas em cache e um `kid` desconhecido provoca atualização. A asserção e cabeçalhos de identidade Cloudflare são removidos antes dos upstreams. Se outro conector substituir `cloudflared`, ele deverá oferecer validação criptográfica equivalente.
 - Falha no Access, regra sem correspondência, hostname incorreto, rota ambígua ou upstream inválido resulta em negação/404/502, nunca em bypass.
 
 ## Segredos e logs
 
-Credenciais do Tunnel, tokens, cookies, cabeçalhos Access, DSN, chaves R2 e Mercado Pago não entram no Git nem em logs. O gateway remove `Authorization` e `X-Local-Zero-Trust` antes de encaminhar. Auditoria administrativa interna permanece obrigatória para ações de negócio; logs do Access complementam, mas não substituem essa trilha.
+Credenciais do Tunnel, tokens, cookies, cabeçalhos Access, DSN, chaves R2 e Mercado Pago não entram no Git nem em logs. O gateway remove `Authorization`, `X-Local-Zero-Trust`, a asserção e cabeçalhos de identidade Cloudflare antes de encaminhar. Auditoria administrativa interna permanece obrigatória para ações de negócio; logs do Access complementam, mas não substituem essa trilha. A validação duplicada exige egress HTTPS do Gateway ao endpoint de certificados do team; indisponibilidade impede requisições administrativas, sem bypass.

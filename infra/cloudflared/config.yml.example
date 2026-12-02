@@ -1,6 +1,6 @@
 # Reference only. Do not commit the tunnel credentials JSON.
 tunnel: <TUNNEL_UUID>
-credentials-file: C:\\ProgramData\\cloudflared\\<TUNNEL_UUID>.json
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
 
 originRequest:
   connectTimeout: 10s
@@ -22,7 +22,7 @@ ingress:
 
   # Dedicated webhook origin: only the exact provider route reaches port 8090.
   - hostname: webhooks.example.com
-    path: ^/api/v1/webhooks/mercado-pago/?$
+    path: ^/api/v1/webhooks/mercado-pago$
     service: http://127.0.0.1:8090
 
   - service: http_status:404

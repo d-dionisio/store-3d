@@ -19,12 +19,12 @@ Em desenvolvimento, gere um valor aleatório com pelo menos 24 caracteres para `
 1. Copie `infra/cloudflared/config.yml.example` para uma localização operacional fora do repositório.
 2. Substitua UUID, caminho de credenciais e os três hostnames.
 3. Mantenha a regra final `http_status:404`.
-4. Preencha `teamName` e o AUD tag da aplicação Access no bloco `originRequest.access`; `required: true` obriga `cloudflared` a validar o JWT antes de alcançar o gateway.
+4. Preencha `teamName` e o AUD tag da aplicação Access no bloco `originRequest.access`; `required: true` obriga `cloudflared` a validar o JWT antes de alcançar o gateway. Configure os mesmos identificadores como `CLOUDFLARE_ACCESS_TEAM` e `CLOUDFLARE_ACCESS_AUD` no processo Access Gateway: em produção ele valida a assinatura, emissor, audience e validade novamente pelo endpoint JWKS HTTPS oficial e falha fechado se a validação não estiver disponível.
 5. Valide com `cloudflared tunnel ingress validate`.
 6. Teste o roteamento de cada URL com `cloudflared tunnel ingress rule <URL>`.
 7. Crie DNS somente após revisar as regras. Não publique 3000, 5432, 8080, 8081, 8082 ou 8090 no roteador/firewall.
 
-O hostname de webhook é separado e sua regra aceita somente a rota exata. O proxy local ainda valida método, tamanho, rate limit e assinatura no backend. Nunca coloque o webhook atrás da sessão administrativa.
+O hostname de webhook é separado e sua regra aceita somente `POST /api/v1/webhooks/mercado-pago` sem variante de caminho; o proxy local vincula por padrão em `127.0.0.1`, valida método, tamanho e rate limit, e o backend valida assinatura HMAC. O loopback impede acesso remoto direto, mas não autentica processos locais: mantenha a porta fora de qualquer publicação de container/firewall e não trate loopback como isolamento entre usuários do host. Nunca coloque o webhook atrás da sessão administrativa.
 
 ## Cloudflare Access para o admin
 

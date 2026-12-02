@@ -1,6 +1,8 @@
 # Build all backend entry points once; Compose can select the process by
 # overriding the image entrypoint (for example, /app/migrate).
 FROM golang:1.25.11-bookworm AS build
+ENV CGO_ENABLED=0 \
+    GOOS=linux
 
 WORKDIR /src
 
@@ -10,10 +12,10 @@ RUN go mod download
 COPY . .
 
 RUN mkdir -p /out \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/migrate ./cmd/migrate \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/access-gateway ./cmd/access-gateway \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/webhook-proxy ./cmd/webhook-proxy
+    && go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api \
+    && go build -trimpath -ldflags="-s -w" -o /out/migrate ./cmd/migrate \
+    && go build -trimpath -ldflags="-s -w" -o /out/access-gateway ./cmd/access-gateway \
+    && go build -trimpath -ldflags="-s -w" -o /out/webhook-proxy ./cmd/webhook-proxy
 
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 
